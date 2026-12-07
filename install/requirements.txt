@@ -1,0 +1,17 @@
+# the solver service's pinned python 3.12 env; NeDO itself is not installed here, it is used from .deps/nedo
+torch @ https://download.pytorch.org/whl/cu126/torch-2.14.1%2Bcu126-cp312-cp312-win_amd64.whl
+triton-windows==3.9.0.post30
+warp-lang==1.20.0
+numpy==2.5.5
+scipy==1.18.1
+PyYAML==6.0.4
+trimesh==5.2.2
+filelock==4.3.3
+fsspec==2026.9.0
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+mpmath==1.3.0
+networkx==3.7
+setuptools==84.2.1
+sympy==1.14.0
+typing_extensions==4.16.0
