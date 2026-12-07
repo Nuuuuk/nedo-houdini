@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 from nedo_houdini import wire  # noqa: E402
 
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 1
+SERVICE_VERSION = 2
 MAX_STRETCH = 10.0  # an edge longer than this times its start length means the solve blew up
 
 
@@ -62,25 +62,35 @@ class Session:
         self.t = t
         f, base = {k: float(v) for k, v in m["settings"].items()}, nedo["config"]
         self.substeps = int(f["substeps"])
-        material = replace(base.material, density=f["density"], tri_ke=f["stretch"], tri_ka=2 * f["stretch"])
-        material = replace(material, edge_ke=f["bend"], friction=f["friction"], cloth_friction=f["friction"])
+        solid = "tets" in m  # tetrahedra instead of triangles: a soft solid
+        if solid:
+            material = nedo["TetMaterial"](
+                density=f["soliddensity"], young_modulus=f["youngs"], poisson_ratio=f["poisson"]
+            )
+        else:
+            material = replace(
+                base.material, density=f["density"], tri_ke=f["stretch"], tri_ka=2 * f["stretch"]
+            )
+            material = replace(material, edge_ke=f["bend"])
+        material = replace(material, friction=f["friction"], cloth_friction=f["friction"])
         physics = replace(
             base.physics, body_contact_radius=f["thickness"], cloth_contact_radius=f["thickness"]
         )
         physics = replace(physics, dt=1.0 / (f["fps"] * self.substeps))
         solver = replace(base.solver, iterations=int(f["iterations"]), dat=True, reuse_contacts=True)
         solver = replace(solver, cuda_graph=True, predictor_gravity=True)
-        pos0, faces = t(m["positions"]), t(m["triangles"], torch.long)
+        pos0, cells = t(m["positions"]), t(m["tets" if solid else "triangles"], torch.long)
         pin_ids = m["pin_ids"]  # ascending, the order the solver wants pin targets in
         pinned = self.inv_perm = None
         if len(pin_ids):
             pinned = torch.zeros(len(pos0), dtype=torch.bool, device=dev)
             pinned[t(pin_ids, torch.long)] = True
         else:  # as upstream's infer.py: Morton order unless pinned
-            perm, self.inv_perm, order = nedo["morton"](pos0, faces)
+            perm, self.inv_perm, order = nedo["morton"](pos0, cells)
             pos0 = pos0[perm].contiguous()
-            faces = self.inv_perm[faces][order].contiguous()
-        self.model = nedo["ModelBuilder"](pos0, faces, pinned=pinned).build(
+            cells = self.inv_perm[cells][order].contiguous()
+        builder = nedo["TetModelBuilder" if solid else "ModelBuilder"]
+        self.model = builder(pos0, cells, pinned=pinned).build(
             material, physics, filter_rings=solver.filter_rings
         )
         self.solver = nedo["Solver"](
@@ -164,8 +174,8 @@ class Service:
         sys.path.insert(0, NEDO)
         import torch
         from nedo.collision.topology import morton_mesh_permutation
-        from nedo.config import inference_weights, load_checkpoint, load_config
-        from nedo.model import ModelBuilder
+        from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_config
+        from nedo.model import ModelBuilder, TetModelBuilder
         from nedo.nn.network import LearnedOptimizer
         from nedo.solver.solver import Solver
         from nedo.state import Control, State
@@ -179,6 +189,8 @@ class Service:
             "net": net,
             "morton": morton_mesh_permutation,
             "ModelBuilder": ModelBuilder,
+            "TetModelBuilder": TetModelBuilder,
+            "TetMaterial": TetMaterial,
             "Solver": Solver,
             "State": State,
             "Control": Control,
@@ -354,9 +366,7 @@ def make_handler(service, server_ref):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument(
-        "--port", type=int, default=int(os.environ.get("NEDO_HOUDINI_SERVICE_PORT") or 47560)
-    )
+    ap.add_argument("--port", type=int, default=int(os.environ.get("NEDO_HOUDINI_SERVICE_PORT") or 47560))
     args = ap.parse_args()
     service = Service()
     server_ref = []
