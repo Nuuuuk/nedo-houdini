@@ -9,6 +9,7 @@ import hou
 from . import client
 
 PARMS = ("density", "stretch", "bend", "friction", "thickness", "substeps", "iterations")
+PARMS += ("soliddensity", "youngs", "poisson")
 SESSIONS = {}  # asset node sessionId() -> its session on the service
 _service = []
 
@@ -41,6 +42,27 @@ def triangles(geo, what):
     out = hou.Geometry()
     promote.execute(out, [tri])
     return np.frombuffer(out.vertexIntAttribValuesAsString("__pt"), np.int32).reshape(-1, 3)
+
+
+def tetrahedra(geo):
+    """(T, 4) point numbers, wound the way the solver wants them"""
+    tagged = hou.Geometry(geo)
+    tagged.addAttrib(hou.attribType.Point, "__pt", 0)
+    tagged.setPointIntAttribValuesFromString("__pt", np.arange(geo.pointCount(), dtype=np.int32).tobytes())
+    tagged.addAttrib(hou.attribType.Prim, "__tet", 0)
+    tagged.setPrimIntAttribValuesFromString("__tet", np.arange(geo.primCount(), dtype=np.int32).tobytes())
+    promote = hou.sopNodeTypeCategory().nodeVerb("attribpromote")
+    for name, inclass in (("__pt", 2), ("__tet", 1)):  # point and primitive, both to vertex
+        promote.setParms({"inname": name, "inclass": inclass, "outclass": 3})
+        out = hou.Geometry()
+        promote.execute(out, [tagged])
+        tagged = out
+    pt, tet = (np.frombuffer(tagged.vertexIntAttribValuesAsString(n), np.int32) for n in ("__pt", "__tet"))
+    tets = pt[np.argsort(tet, kind="stable")].reshape(-1, 4)  # vertices are not always stored tet by tet
+    a, b, c, d = points(geo)[tets.T]
+    inverted = np.einsum("ij,ij->i", np.cross(b - a, c - a), d - a) < 0
+    tets[inverted] = tets[inverted][:, [0, 2, 1, 3]]
+    return tets
 
 
 def closed(tris):
@@ -107,7 +129,8 @@ def session(sop, asset, start):
     if sess is not None and sess["quick"] == quick:
         return sess
     # topology ids also change when the input just cooked again, so look at the triangles themselves
-    tris, pins = triangles(cloth0, "cloth"), pin_ids(cloth0, group)
+    solid = cloth0.primCount() and cloth0.countPrimType(hou.primType.Tetrahedron) == cloth0.primCount()
+    tris, pins = tetrahedra(cloth0) if solid else triangles(cloth0, "cloth"), pin_ids(cloth0, group)
     key = hashlib.blake2b(repr(quick[:1] + quick[3:]).encode() + tris.tobytes() + pins.tobytes()).hexdigest()
     if sess is not None and sess["key"] == key:
         sess["quick"] = quick
@@ -137,7 +160,7 @@ def session(sop, asset, start):
             "client": client.CLIENT_ID,
             "settings": settings,
             "positions": pos0,
-            "triangles": tris,
+            "tets" if solid else "triangles": tris,
             "pin_ids": pins,
             "pins": pos0[pins],
             "body_faces": body_faces,
