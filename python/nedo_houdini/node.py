@@ -117,7 +117,7 @@ def cook(sop):
 
 def session(sop, asset, start):
     """the node's session, opened again when the start-frame cloth, the pin group or a parameter changed"""
-    cloth0 = sop.inputGeometryAtFrame(start, 0)
+    cloth0 = sop.inputs()[2].geometry()  # the asset's Time Shift: the cloth at the start frame
     group = asset.evalParm("pingroup").strip()
     settings = {name: asset.evalParm(name) for name in PARMS}
     settings["fps"] = hou.fps()
