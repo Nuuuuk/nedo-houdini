@@ -1,4 +1,4 @@
-"""Cook and callbacks of the NeDO Houdini SOP."""
+"""Cook and callbacks of the NeDO Solver SOP."""
 
 import hashlib
 
@@ -159,8 +159,13 @@ def advance(sop, sess, k, start):
     if k <= sess["last"]:
         return c.post("/sessions/advance", {"session": sess["session"], "frame": k})["positions"]
     first = sess["last"] + 1
-    with hou.InterruptableOperation("Simulating NeDO cloth", open_interrupt_dialog=True) as op:
+    with hou.InterruptableOperation(
+        "NeDO", long_operation_name="Simulating NeDO cloth", open_interrupt_dialog=True
+    ) as op:
         for j in range(first, k + 1):
+            op.updateLongProgress(
+                (j - first) / (k - first + 1), f"Simulating frame {start + j} of {start + k}"
+            )
             msg = {"session": sess["session"], "frame": j, "body": np.empty((0, 3), np.float32)}
             if sess["body_count"]:
                 collider = sop.inputGeometryAtFrame(start + j, 1)
@@ -178,7 +183,6 @@ def advance(sop, sess, k, start):
                 raise
             sess["last"] = j
             sess["solve"] += reply["solve"]
-            op.updateProgress((j - first + 1) / (k - first + 1))
     return reply["positions"]
 
 
