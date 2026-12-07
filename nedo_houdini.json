@@ -1,0 +1,8 @@
+{
+    "env": [
+        {"NEDO_HOUDINI": "$HOUDINI_PACKAGE_PATH"},
+        {"PYTHONPATH": {"value": "$NEDO_HOUDINI/python", "method": "append"}}
+    ],
+    "hpath": "$NEDO_HOUDINI",
+    "enable": "houdini_version >= '22.0'"
+}

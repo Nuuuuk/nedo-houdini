@@ -1,0 +1,4 @@
+*.hda binary
+*.hip binary
+*.bat text eol=crlf
+media/ export-ignore

@@ -1,0 +1,6 @@
+.venv/
+.deps/
+__pycache__/
+*.pyc
+*.npz
+service.log
