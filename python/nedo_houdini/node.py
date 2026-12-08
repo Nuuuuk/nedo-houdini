@@ -173,6 +173,9 @@ def cook(sop):
     try:
         for attempt in (0, 1):
             sess = session(sop, asset, start)
+            if collider_changed(sop, sess, frame - start, start):
+                close(asset)
+                sess = session(sop, asset, start)
             try:
                 reply = advance(sop, asset, sess, frame - start, start)
                 break
@@ -214,6 +217,18 @@ def cook_collider(sop):
     sop.geometry().setPointFloatAttribValuesFromString("P", body.astype(np.float32).tobytes())
 
 
+def digest(a):
+    return hashlib.blake2b(a.tobytes(), digest_size=16).digest()
+
+
+def collider_changed(sop, sess, k, start):
+    """frame k is simulated, and the collider there is no longer the one it was simulated with"""
+    if k > sess["last"] or not sess["body_count"]:
+        return False
+    collider = sop.inputGeometryAtFrame(start + k, 1)
+    return collider is None or digest(points(collider)) != sess["sent"][k]
+
+
 def session(sop, asset, start):
     """the node's session, opened again when the start-frame inputs, a group or a parameter changed"""
     cloth0 = sop.inputs()[2].geometry()  # the asset's Time Shift: the cloth at the start frame
@@ -231,9 +246,15 @@ def session(sop, asset, start):
         stitch_ids += tuple(
             repr(a.dataId()) for a in stitch0.primAttribs() if a.name() in ("type", "stitch_ratio")
         )
-    data = [pos0] + [a for a in extra.values() if a is not None]
+    collider0 = sop.inputGeometryAtFrame(start, 1)
+    if collider0 is not None and not collider0.pointCount():
+        collider0 = None
+    body0 = points(collider0) if collider0 is not None else np.empty((0, 3), np.float32)
+    data = [pos0, body0] + [a for a in extra.values() if a is not None]
     sig = hashlib.blake2b(b"".join(a.tobytes() for a in data) + repr(list(extra)).encode(), digest_size=16)
     counts = (cloth0.pointCount(), cloth0.primCount(), cloth0.vertexCount())
+    if collider0 is not None:
+        counts += (len(body0), collider0.primCount(), repr(collider0.topologyDataId()))
     quick = (sig.hexdigest(), counts, repr(cloth0.topologyDataId()), stitch_ids, groups, start)
     quick += (tuple(sorted(settings.items())),)
     sess = SESSIONS.get(asset.sessionId())
@@ -245,18 +266,12 @@ def session(sop, asset, start):
     seams, ratios, skipped = np.empty((0, 3), np.int64), np.empty(0, np.float32), 0
     if stitch0 is not None:
         seams, ratios, skipped = stitches(stitch0, len(pos0))
-    key = repr(quick[:1] + quick[4:]).encode() + tris.tobytes() + pins.tobytes() + att.tobytes()
-    key = hashlib.blake2b(key + seams.tobytes() + ratios.tobytes())
-    if sess is not None and sess["key"] == key.hexdigest():
-        sess["quick"] = quick
-        return sess
     warnings = []
     if skipped:
         warnings.append(f"{skipped} stitch primitives are not open lines of 2 or 3 points and were left out.")
-    body_faces, body0 = np.empty((0, 3), np.int32), np.empty((0, 3), np.float32)
-    collider0 = sop.inputGeometryAtFrame(start, 1)
-    if collider0 is not None and collider0.pointCount():
-        body_faces, body0 = triangles(collider0, "collider"), points(collider0)
+    body_faces = np.empty((0, 3), np.int32)
+    if collider0 is not None:
+        body_faces = triangles(collider0, "collider")
         if not closed(body_faces):
             warnings.append(
                 "The collider is not closed. Telling inside from outside may go wrong near its holes."
@@ -273,6 +288,11 @@ def session(sop, asset, start):
             kept = hou.Geometry(collider0)
             kept.deletePrims([kept.prim(p.number()) for p in prims], keep_points=True)
             body_faces = triangles(kept, "collider")
+    key = repr(quick[:1] + quick[4:]).encode() + tris.tobytes() + pins.tobytes() + att.tobytes()
+    key = hashlib.blake2b(key + seams.tobytes() + ratios.tobytes() + body_faces.tobytes())
+    if sess is not None and sess["key"] == key.hexdigest():
+        sess["quick"] = quick
+        return sess
     if settings["body_motion"] is not None:
         if not len(body0):
             raise hou.NodeError("Body Motion needs a collider.")
@@ -308,6 +328,7 @@ def session(sop, asset, start):
     reply = c.post("/sessions/open", msg)
     sess = {"session": reply["session"], "quick": quick, "key": key.hexdigest(), "last": 0}
     sess.update(pins=pins, att=att, warnings=warnings, body_count=len(body0), solve=0.0)
+    sess["sent"] = {}  # frame -> digest of the collider it was simulated with
     SESSIONS[asset.sessionId()] = sess
     return sess
 
@@ -343,6 +364,7 @@ def simulate(sop, asset, sess, k, start):
                         f"The collider's point count changes at frame {start + j}. It has to stay the same over time."
                     )
                 msg["body"] = points(collider)
+                sess["sent"][j] = digest(msg["body"])
             if len(sess["pins"]) or len(sess["att"]):
                 cloth = points(sop.inputGeometryAtFrame(start + j, 0))
                 msg["pins"], msg["attachments"] = cloth[sess["pins"]], cloth[sess["att"]]
