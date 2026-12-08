@@ -14,7 +14,7 @@ from . import wire
 HOST = "127.0.0.1"
 PORT = 47560
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 1
+SERVICE_VERSION = 4
 CLIENT_ID = uuid.uuid4().hex
 MAX_LOG_BYTES = 4_000_000
 
@@ -33,12 +33,6 @@ class ServiceGone(ServiceError):
 
 class SessionLost(ServiceError):
     pass
-
-
-class Diverged(ServiceError):
-    def __init__(self, frame):
-        super().__init__(f"diverged at frame {frame}")
-        self.frame = frame
 
 
 def service_port():
@@ -136,8 +130,6 @@ class Client:
         reply = wire.decode(raw)
         if resp.status == 404:
             raise SessionLost(reply.get("error"))
-        if resp.status == 409:
-            raise Diverged(reply["frame"])
         if resp.status != 200:
             raise ServiceError(f"NeDO service: {reply.get('error')}")
         return reply
