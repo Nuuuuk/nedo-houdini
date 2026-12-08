@@ -18,14 +18,7 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 from nedo_houdini import wire  # noqa: E402
 
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 3
-MAX_STRETCH = 10.0  # an edge longer than this times its start length means the solve blew up
-
-
-class Diverged(Exception):
-    def __init__(self, frame):
-        super().__init__(f"diverged at frame {frame}")
-        self.frame = frame
+SERVICE_VERSION = 4
 
 
 def pid_alive(pid):
@@ -125,7 +118,6 @@ class Session:
         # frame -> what it starts the next frame from, all on the GPU
         self.frames = {0: {"pos": pos0, "vel": vel0, "hist": None, "body": body0, "pins": pins0}}
         self.frames[0].update(att=att0, solved=body0, info={})
-        self.failed = None
         if self.joint_config is None:
             # capture the CUDA graph now on a throwaway state, so the first frame isn't a second slower
             warm = self.State(pos0.clone(), vel0.clone())
@@ -159,8 +151,6 @@ class Session:
     def advance(self, m):
         """frame k from frame k-1 and the inputs at k, or the stored frame k when no inputs come along"""
         k = int(m["frame"])
-        if self.failed is not None and k >= self.failed:
-            raise Diverged(self.failed)
         if "body" not in m:
             if k not in self.frames:
                 raise ValueError(f"frame {k} is not simulated")
@@ -198,11 +188,6 @@ class Session:
             info["metrics"] = dict(self.joint.metrics)
         if self.compute_energy:
             info["energy"] = terms
-        e = self.model.edges
-        stretch = (st.positions[e[:, 1]] - st.positions[e[:, 0]]).norm(dim=-1) / self.model.rest_edge_length
-        if not bool((stretch <= MAX_STRETCH).all()):  # also false for nan and inf
-            self.failed, self.live = k, None
-            raise Diverged(k)
         solved = body if self.joint is None else self.joint.positions.clone()
         self.frames[k] = {"pos": st.positions.clone(), "vel": st.velocity.clone(), "hist": st.history.clone()}
         self.frames[k].update(body=body, pins=pins, att=att, solved=solved, info=info)
@@ -418,8 +403,6 @@ def make_handler(service, server_ref):
                     reply = {}
                 else:
                     return self.send(404, wire.encode({"error": f"unknown path {self.path}"}))
-            except Diverged as e:
-                return self.send(409, wire.encode({"error": str(e), "frame": e.frame}))
             except LookupError as e:
                 return self.send(404, wire.encode({"error": str(e)}))
             except Exception as e:
