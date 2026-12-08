@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import traceback
-from dataclasses import replace
+from dataclasses import fields, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 from nedo_houdini import wire  # noqa: E402
 
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 2
+SERVICE_VERSION = 3
 MAX_STRETCH = 10.0  # an edge longer than this times its start length means the solve blew up
 
 
@@ -49,6 +49,11 @@ def pid_alive(pid):
     return code.value == 259  # STILL_ACTIVE
 
 
+def pick(cls, s, **extra):
+    """the settings named like the fields of an upstream config class"""
+    return {**{f.name: s[f.name] for f in fields(cls) if f.name in s}, **extra}
+
+
 class Session:
     """one node's simulation; frame k is k frames after the start frame"""
 
@@ -60,66 +65,95 @@ class Session:
             return torch.as_tensor(a, dtype=dtype, device=dev)
 
         self.t = t
-        f, base = {k: float(v) for k, v in m["settings"].items()}, nedo["config"]
-        self.substeps = int(f["substeps"])
+        s, base = m["settings"], nedo["config"]
+        self.substeps, self.compute_energy = int(s["substeps"]), bool(s["compute_energy"])
         solid = "tets" in m  # tetrahedra instead of triangles: a soft solid
         if solid:
-            material = nedo["TetMaterial"](
-                density=f["soliddensity"], young_modulus=f["youngs"], poisson_ratio=f["poisson"]
-            )
+            TetMaterial = nedo["TetMaterial"]
+            material = TetMaterial(**pick(TetMaterial, s, density=s["tet_density"]))
         else:
-            material = replace(
-                base.material, density=f["density"], tri_ke=f["stretch"], tri_ka=2 * f["stretch"]
-            )
-            material = replace(material, edge_ke=f["bend"])
-        material = replace(material, friction=f["friction"], cloth_friction=f["friction"])
-        physics = replace(
-            base.physics, body_contact_radius=f["thickness"], cloth_contact_radius=f["thickness"]
-        )
-        physics = replace(physics, dt=1.0 / (f["fps"] * self.substeps))
-        solver = replace(base.solver, iterations=int(f["iterations"]), dat=True, reuse_contacts=True)
-        solver = replace(solver, cuda_graph=True, predictor_gravity=True)
+            material = replace(base.material, **pick(type(base.material), s))
+        physics = replace(base.physics, **pick(type(base.physics), s, dt=1.0 / (s["fps"] * self.substeps)))
+        solver = replace(base.solver, **pick(type(base.solver), s))
         pos0, cells = t(m["positions"]), t(m["tets" if solid else "triangles"], torch.long)
+        rest = t(m["rest"]) if "rest" in m else pos0
+        vel0 = t(m["velocity"]) if "velocity" in m else torch.zeros_like(pos0)
+        stitches, ratios = t(m["stitches"], torch.long), t(m["stitch_ratios"])
+        att_ids = t(m["attachment_ids"], torch.long)
+        tet_density = t(m["tet_density"]) if "tet_density" in m else None
+        tet_scale = t(m["tet_stiffness_scale"]) if "tet_stiffness_scale" in m else None
         pin_ids = m["pin_ids"]  # ascending, the order the solver wants pin targets in
         pinned = self.inv_perm = None
         if len(pin_ids):
             pinned = torch.zeros(len(pos0), dtype=torch.bool, device=dev)
             pinned[t(pin_ids, torch.long)] = True
-        else:  # as upstream's infer.py: Morton order unless pinned
-            perm, self.inv_perm, order = nedo["morton"](pos0, cells)
-            pos0 = pos0[perm].contiguous()
-            cells = self.inv_perm[cells][order].contiguous()
-        builder = nedo["TetModelBuilder" if solid else "ModelBuilder"]
-        self.model = builder(pos0, cells, pinned=pinned).build(
-            material, physics, filter_rings=solver.filter_rings
-        )
+        else:  # as upstream's reorder_scene: Morton order unless pinned
+            perm, inv, order = nedo["morton"](rest, cells)
+            rest, pos0, vel0 = rest[perm].contiguous(), pos0[perm].contiguous(), vel0[perm].contiguous()
+            cells = inv[cells][order].contiguous()
+            tet_density = None if tet_density is None else tet_density[order].contiguous()
+            tet_scale = None if tet_scale is None else tet_scale[order].contiguous()
+            stitches, att_ids = inv[stitches].contiguous(), inv[att_ids].contiguous()
+            self.inv_perm = inv
+        if solid:
+            builder = nedo["TetModelBuilder"](
+                rest, cells, pinned=pinned, tet_density=tet_density, tet_stiffness_scale=tet_scale
+            )
+        else:
+            builder = nedo["ModelBuilder"](rest, cells, pinned=pinned, stitches=(stitches, ratios))
+        self.model = builder.build(material, physics, filter_rings=solver.filter_rings)
+        self.body_faces = t(m["body_faces"], torch.long)
         self.solver = nedo["Solver"](
-            self.model,
-            nedo["net"],
-            t(m["body_faces"], torch.long),
-            config=solver,
-            prescribe_pins=pinned is not None,
+            self.model, nedo["net"], self.body_faces, config=solver, prescribe_pins=bool(s["prescribe_pins"])
         )
+        # as upstream's with_scene_constraints: attachments only with a stiffness
+        if not s["attachment_stiffness"]:
+            att_ids = att_ids[:0]
+        if len(stitches) or len(att_ids):
+            stiffness = float(s["stitch_stiffness"]) if len(stitches) else 0.0
+            self.solver.energy = nedo["StitchEnergy"](
+                self.solver.energy, stitches, ratios, stiffness, att_ids, float(s["attachment_stiffness"])
+            )
         self.State, self.Control = nedo["State"], nedo["Control"]
-        body0, pins0 = t(m["body"]), t(m["pins"]) if pinned is not None else None
-        # frame -> (positions, velocity, history, body, pins), all on the GPU
-        self.frames = {0: (pos0, torch.zeros_like(pos0), None, body0, pins0)}
+        body0 = t(m["body"])
+        pins0 = t(m["pins"]) if pinned is not None else None
+        att0 = t(m["attachments"]) if len(att_ids) else None
+        self.body0, self.targets, self.joint = body0, att0, None
+        self.joint_config, self.JointBody = None, nedo["JointBody"]
+        if s["body_motion"] is not None:
+            self.joint_config = nedo["JointBodyConfig"](**s["body_motion"])
+        # frame -> what it starts the next frame from, all on the GPU
+        self.frames = {0: {"pos": pos0, "vel": vel0, "hist": None, "body": body0, "pins": pins0}}
+        self.frames[0].update(att=att0, solved=body0, info={})
         self.failed = None
-        # capture the CUDA graph now on a throwaway state, so the first frame isn't a second slower
-        warm = self.State(pos0.clone(), torch.zeros_like(pos0))
-        self.solver.step_many(warm, [self.Control(body0, body0, pins0, None)] * 2)
+        if self.joint_config is None:
+            # capture the CUDA graph now on a throwaway state, so the first frame isn't a second slower
+            warm = self.State(pos0.clone(), vel0.clone())
+            self.solver.step_many(warm, [self.Control(body0, body0, pins0, att0)] * 2)
         self.restore(0)
 
     def restore(self, k):
-        pos, vel, hist, _, _ = self.frames[k]
+        f = self.frames[k]
+        hist = f["hist"]
         # a new State: edits to a state that lives in the CUDA graph are ignored
         self.state = self.State(
-            pos.clone(), vel.clone(), history=None if hist is None else hist.clone(), frame=k * self.substeps
+            f["pos"].clone(),
+            f["vel"].clone(),
+            history=None if hist is None else hist.clone(),
+            frame=k * self.substeps,
         )
+        if self.joint_config is not None:
+            # built on the start frame's collider like the first one, then moved to the stored solved one
+            targets = None if self.frames[0]["att"] is None else self.joint_targets
+            self.joint = self.JointBody(self.solver, self.body0, self.body_faces, self.joint_config, targets)
+            self.joint.positions = f["solved"].clone()
         self.live = k
 
+    def joint_targets(self, body):
+        return self.targets
+
     def positions(self, k):
-        pos = self.frames[k][0]
+        pos = self.frames[k]["pos"]
         return (pos if self.inv_perm is None else pos[self.inv_perm]).cpu().numpy()
 
     def advance(self, m):
@@ -137,24 +171,41 @@ class Session:
             self.restore(k - 1)
         for j in [j for j in self.frames if j >= k]:
             del self.frames[j]
-        torch = self.torch
-        _, _, _, body_prev, pins_prev = self.frames[k - 1]
-        body, pins = self.t(m["body"]), self.t(m["pins"]) if pins_prev is not None else None
-        controls, b0 = [], body_prev
-        for s in range(1, self.substeps + 1):  # collider and pins linear in time between frames
-            a = s / self.substeps
-            b1 = torch.lerp(body_prev, body, a)
-            controls.append(
-                self.Control(b0, b1, None if pins is None else torch.lerp(pins_prev, pins, a), None)
-            )
+        torch, prev = self.torch, self.frames[k - 1]
+        body = self.t(m["body"])
+        pins = self.t(m["pins"]) if prev["pins"] is not None else None
+        att = self.t(m["attachments"]) if prev["att"] is not None else None
+
+        def lerp(a, b, w):
+            return None if a is None else torch.lerp(a, b, w)
+
+        # collider, pins and attachment targets linear in time between frames
+        controls, b0 = [], prev["body"]
+        for s in range(1, self.substeps + 1):
+            w = s / self.substeps
+            b1 = torch.lerp(prev["body"], body, w)
+            controls.append(self.Control(b0, b1, lerp(prev["pins"], pins, w), lerp(prev["att"], att, w)))
             b0 = b1
-        self.solver.step_many(self.state, controls, compute_last_energy=False)
-        st, e = self.state, self.model.edges
+        info, st = {}, self.state
+        if self.joint is None:
+            stiffness = {n: m[n] for n in ("body_stiffness", "cloth_stiffness") if n in m}
+            terms = self.solver.step_many(st, controls, compute_last_energy=self.compute_energy, **stiffness)
+        else:  # one step per call, the attachment targets come from joint_targets
+            for i, c in enumerate(controls):
+                self.targets = c.attachment_targets
+                last = self.compute_energy and i == len(controls) - 1
+                terms = self.joint.step(st, c, compute_energy=last)
+            info["metrics"] = dict(self.joint.metrics)
+        if self.compute_energy:
+            info["energy"] = terms
+        e = self.model.edges
         stretch = (st.positions[e[:, 1]] - st.positions[e[:, 0]]).norm(dim=-1) / self.model.rest_edge_length
         if not bool((stretch <= MAX_STRETCH).all()):  # also false for nan and inf
             self.failed, self.live = k, None
             raise Diverged(k)
-        self.frames[k] = (st.positions.clone(), st.velocity.clone(), st.history.clone(), body, pins)
+        solved = body if self.joint is None else self.joint.positions.clone()
+        self.frames[k] = {"pos": st.positions.clone(), "vel": st.velocity.clone(), "hist": st.history.clone()}
+        self.frames[k].update(body=body, pins=pins, att=att, solved=solved, info=info)
         self.live = k
         return 1
 
@@ -173,10 +224,13 @@ class Service:
         t0 = time.perf_counter()
         sys.path.insert(0, NEDO)
         import torch
+        from nedo.collision.joint import JointBodyConfig
         from nedo.collision.topology import morton_mesh_permutation
         from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_config
+        from nedo.energy import StitchEnergy
         from nedo.model import ModelBuilder, TetModelBuilder
         from nedo.nn.network import LearnedOptimizer
+        from nedo.solver.joint_body import JointBody
         from nedo.solver.solver import Solver
         from nedo.state import Control, State
 
@@ -191,6 +245,9 @@ class Service:
             "ModelBuilder": ModelBuilder,
             "TetModelBuilder": TetModelBuilder,
             "TetMaterial": TetMaterial,
+            "StitchEnergy": StitchEnergy,
+            "JointBody": JointBody,
+            "JointBodyConfig": JointBodyConfig,
             "Solver": Solver,
             "State": State,
             "Control": Control,
@@ -242,7 +299,16 @@ class Service:
         stepped = session.advance(m)
         self.nedo["torch"].cuda.synchronize()
         solve = time.perf_counter() - t0
-        return {"positions": session.positions(int(m["frame"])), "stepped": stepped, "solve": solve}
+        k = int(m["frame"])
+        reply = {
+            "positions": session.positions(k),
+            "stepped": stepped,
+            "solve": solve,
+            **session.frames[k]["info"],
+        }
+        if session.joint_config is not None:
+            reply["body"] = session.frames[k]["solved"].cpu().numpy()
+        return reply
 
     def close(self, sids):
         with self.lock:

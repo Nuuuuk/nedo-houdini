@@ -8,8 +8,30 @@ import hou
 
 from . import client
 
-PARMS = ("density", "stretch", "bend", "friction", "thickness", "substeps", "iterations")
-PARMS += ("soliddensity", "youngs", "poisson")
+# the solver's parameters, named as upstream; read at the start frame and fixed for the run
+PARMS = (
+    "substeps",
+    "density",
+    "tri_ke",
+    "tri_ka",
+    "edge_ke",
+    "tet_density",
+    "young_modulus",
+    "poisson_ratio",
+)
+PARMS += (
+    "gravity",
+    "damping_rate",
+    "friction",
+    "friction_eps",
+    "body_contact_radius",
+    "body_contact_stiffness",
+)
+PARMS += ("cloth_contact_radius", "cloth_contact_stiffness", "dat_gamma", "query_radius", "filter_rings")
+PARMS += ("rest_exclusion_radius", "stitch_stiffness", "attachment_stiffness", "iterations", "edge_eps")
+TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "predictor_gravity", "cuda_graph")
+TOGGLES += ("compute_energy",)
+OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
 SESSIONS = {}  # asset node sessionId() -> its session on the service
 _service = []
 
@@ -72,7 +94,7 @@ def closed(tris):
     return bool((counts == 2).all())
 
 
-def pin_ids(geo, group):
+def group_ids(geo, group, what):
     if not group:
         return np.empty(0, np.int64)
     try:
@@ -80,8 +102,66 @@ def pin_ids(geo, group):
     except hou.OperationFailed:
         pts = ()
     if not pts:
-        raise hou.NodeError(f"The pin group '{group}' is not on the cloth, or it is empty.")
+        raise hou.NodeError(f"The {what} group '{group}' is not on the cloth, or it is empty.")
     return np.unique([p.number() for p in pts]).astype(np.int64)
+
+
+def attrib(geo, kind, name, size):
+    """an attribute's values, or None when there is no float attribute of that name and size"""
+    a = geo.findPointAttrib(name) if kind == "point" else geo.findPrimAttrib(name)
+    if a is None or a.dataType() != hou.attribData.Float or a.size() != size:
+        return None
+    raw = (
+        geo.pointFloatAttribValuesAsString(name)
+        if kind == "point"
+        else geo.primFloatAttribValuesAsString(name)
+    )
+    return np.frombuffer(raw, np.float32).reshape(-1, size) if size > 1 else np.frombuffer(raw, np.float32)
+
+
+def stitches(geo, count):
+    """(S, 3) point rows and ratios, as upstream: point i tied to (1 - r) * j + r * k"""
+    rows, ratios, skipped = [], [], 0
+    kind = geo.findPrimAttrib("type")  # Vellum Constraints writes every kind of constraint it makes in there
+    vellum = kind is not None and kind.dataType() == hou.attribData.String
+    ratio = geo.findPrimAttrib("stitch_ratio")
+    for prim in geo.prims():
+        # ptprim: a stitch to the closest polygon, 5-point lines upstream has no form for, so they get counted
+        if vellum and prim.attribValue("type") not in ("stitch", "ptprim"):
+            continue
+        pts = [v.point().number() for v in prim.vertices()]
+        if prim.type() != hou.primType.Polygon or prim.isClosed() or len(pts) not in (2, 3):
+            skipped += 1
+            continue
+        rows.append(pts if len(pts) == 3 else pts + pts[1:])
+        ratios.append(prim.attribValue(ratio) if ratio is not None and len(pts) == 3 else 0.0)
+    rows = np.array(rows, np.int64).reshape(-1, 3)
+    if len(rows) and rows.max() >= count:
+        raise hou.NodeError("The stitches use point numbers the cloth does not have.")
+    return rows, np.array(ratios, np.float32), skipped
+
+
+def settings_at(asset, start):
+    s = {name: asset.parm(name).evalAtFrame(start) for name in PARMS}
+    s.update({name: bool(asset.parm(name).evalAtFrame(start)) for name in TOGGLES})
+    for name in OPTIONAL:
+        on = asset.parm("use_" + name).evalAtFrame(start)
+        s[name] = asset.parmTuple(name).evalAtFrame(start) if on else None
+        s[name] = s[name][0] if s[name] is not None and len(s[name]) == 1 else s[name]
+    s["body_motion"] = None
+    if asset.parm("body_motion").evalAtFrame(start):
+        refresh = asset.parm("refresh_interval").evalAtFrame(start)
+        radius = asset.parm("pair_contact_radius").evalAtFrame(start)
+        s["body_motion"] = {
+            "refresh_interval": refresh if asset.parm("use_refresh_interval").evalAtFrame(start) else None,
+            "self_contact": bool(asset.parm("self_contact").evalAtFrame(start)),
+            "pair_contact_stiffness": asset.parm("pair_contact_stiffness").evalAtFrame(start),
+            "pair_contact_radius": radius
+            if asset.parm("use_pair_contact_radius").evalAtFrame(start)
+            else None,
+        }
+    s["fps"] = hou.fps()
+    return s
 
 
 def cook(sop):
@@ -94,7 +174,7 @@ def cook(sop):
         for attempt in (0, 1):
             sess = session(sop, asset, start)
             try:
-                pos = advance(sop, sess, frame - start, start)
+                reply = advance(sop, asset, sess, frame - start, start)
                 break
             except (client.SessionLost, client.ServiceGone):  # the service was restarted
                 SESSIONS.pop(asset.sessionId(), None)
@@ -107,43 +187,102 @@ def cook(sop):
         ) from None
     except client.ServiceError as e:
         raise hou.NodeError(str(e)) from None
-    geo = sop.geometry()
+    for text in sess["warnings"]:
+        sop.addWarning(text)
+    pos, geo = reply["positions"], sop.geometry()
     if geo.pointCount() != len(pos):
         raise hou.NodeError(
             f"The cloth has {geo.pointCount()} points here and {len(pos)} at the start frame."
         )
     geo.setPointFloatAttribValuesFromString("P", pos.astype(np.float32).tobytes())
+    values = {f"energy_{k}": v for k, v in reply.get("energy", {}).items()}
+    for name, value in {**values, **reply.get("metrics", {})}.items():
+        geo.addAttrib(hou.attribType.Global, name, type(value)(0))
+        geo.setGlobalAttribValue(name, value)
+
+
+def cook_collider(sop):
+    """the collider as the solver moved it, for Body Motion"""
+    asset = sop.parent()
+    frame = int(round(hou.frame()))
+    start = asset.evalParm("startframe")
+    sess = SESSIONS.get(asset.sessionId())
+    if frame <= start or sess is None or "body" not in sess:
+        return
+    k, body = sess["body"]
+    if k != frame - start:
+        msg = {"session": sess["session"], "frame": frame - start}
+        try:
+            body = service().post("/sessions/advance", msg)["body"]
+        except client.ServiceError as e:
+            raise hou.NodeError(str(e)) from None
+    sop.geometry().setPointFloatAttribValuesFromString("P", body.astype(np.float32).tobytes())
 
 
 def session(sop, asset, start):
-    """the node's session, opened again when the start-frame cloth, the pin group or a parameter changed"""
+    """the node's session, opened again when the start-frame inputs, a group or a parameter changed"""
     cloth0 = sop.inputs()[2].geometry()  # the asset's Time Shift: the cloth at the start frame
-    group = asset.evalParm("pingroup").strip()
-    settings = {name: asset.evalParm(name) for name in PARMS}
-    settings["fps"] = hou.fps()
+    groups = tuple(asset.evalParm(n).strip() for n in ("pingroup", "attachgroup", "excludegroup"))
+    settings = settings_at(asset, start)
     pos0 = points(cloth0)
-    sig = hashlib.blake2b(pos0.tobytes(), digest_size=16).hexdigest()
+    solid = cloth0.primCount() and cloth0.countPrimType(hou.primType.Tetrahedron) == cloth0.primCount()
+    extra = {n: attrib(cloth0, "point", n, 3) for n in ("rest", "v")}
+    if solid:
+        extra.update({n: attrib(cloth0, "prim", n, 1) for n in ("tet_density", "tet_stiffness_scale")})
+    stitch0 = sop.inputs()[3].geometry() if asset.input(2) is not None else None  # also a Time Shift
+    stitch_ids = None
+    if stitch0 is not None:
+        stitch_ids = (stitch0.primCount(), stitch0.vertexCount(), repr(stitch0.topologyDataId()))
+        stitch_ids += tuple(
+            repr(a.dataId()) for a in stitch0.primAttribs() if a.name() in ("type", "stitch_ratio")
+        )
+    data = [pos0] + [a for a in extra.values() if a is not None]
+    sig = hashlib.blake2b(b"".join(a.tobytes() for a in data) + repr(list(extra)).encode(), digest_size=16)
     counts = (cloth0.pointCount(), cloth0.primCount(), cloth0.vertexCount())
-    quick = (sig, counts, repr(cloth0.topologyDataId()), group, start, tuple(sorted(settings.items())))
+    quick = (sig.hexdigest(), counts, repr(cloth0.topologyDataId()), stitch_ids, groups, start)
+    quick += (tuple(sorted(settings.items())),)
     sess = SESSIONS.get(asset.sessionId())
     if sess is not None and sess["quick"] == quick:
         return sess
     # topology ids also change when the input just cooked again, so look at the triangles themselves
-    solid = cloth0.primCount() and cloth0.countPrimType(hou.primType.Tetrahedron) == cloth0.primCount()
-    tris, pins = tetrahedra(cloth0) if solid else triangles(cloth0, "cloth"), pin_ids(cloth0, group)
-    key = hashlib.blake2b(repr(quick[:1] + quick[3:]).encode() + tris.tobytes() + pins.tobytes()).hexdigest()
-    if sess is not None and sess["key"] == key:
+    tris = tetrahedra(cloth0) if solid else triangles(cloth0, "cloth")
+    pins, att = group_ids(cloth0, groups[0], "pin"), group_ids(cloth0, groups[1], "attach")
+    seams, ratios, skipped = np.empty((0, 3), np.int64), np.empty(0, np.float32), 0
+    if stitch0 is not None:
+        seams, ratios, skipped = stitches(stitch0, len(pos0))
+    key = repr(quick[:1] + quick[4:]).encode() + tris.tobytes() + pins.tobytes() + att.tobytes()
+    key = hashlib.blake2b(key + seams.tobytes() + ratios.tobytes())
+    if sess is not None and sess["key"] == key.hexdigest():
         sess["quick"] = quick
         return sess
+    warnings = []
+    if skipped:
+        warnings.append(f"{skipped} stitch primitives are not open lines of 2 or 3 points and were left out.")
     body_faces, body0 = np.empty((0, 3), np.int32), np.empty((0, 3), np.float32)
     collider0 = sop.inputGeometryAtFrame(start, 1)
     if collider0 is not None and collider0.pointCount():
         body_faces, body0 = triangles(collider0, "collider"), points(collider0)
         if not closed(body_faces):
-            raise hou.NodeError(
-                "The collider is not closed: every edge has to be shared by exactly two triangles. Close its holes, "
-                "or give it some thickness (PolyExtrude) if it is a sheet."
+            warnings.append(
+                "The collider is not closed. Telling inside from outside may go wrong near its holes."
             )
+        if groups[2]:
+            try:
+                prims = collider0.globPrims(groups[2])
+            except hou.OperationFailed:
+                prims = ()
+            if not prims:
+                raise hou.NodeError(
+                    f"The exclude group '{groups[2]}' is not on the collider, or it is empty."
+                )
+            kept = hou.Geometry(collider0)
+            kept.deletePrims([kept.prim(p.number()) for p in prims], keep_points=True)
+            body_faces = triangles(kept, "collider")
+    if settings["body_motion"] is not None:
+        if not len(body0):
+            raise hou.NodeError("Body Motion needs a collider.")
+        if len(pins):
+            warnings.append("Body Motion ignores the pin group.")
     close(asset)
     c = service()
     with hou.InterruptableOperation(
@@ -154,34 +293,48 @@ def session(sop, asset, start):
                 -1.0, "Loading the NeDO solver (minutes on the very first run)"
             )
         )
-    reply = c.post(
-        "/sessions/open",
-        {
-            "client": client.CLIENT_ID,
-            "settings": settings,
-            "positions": pos0,
-            "tets" if solid else "triangles": tris,
-            "pin_ids": pins,
-            "pins": pos0[pins],
-            "body_faces": body_faces,
-            "body": body0,
-        },
-    )
-    sess = {"session": reply["session"], "quick": quick, "key": key, "last": 0, "failed": None, "pins": pins}
-    sess["body_count"], sess["solve"] = len(body0), 0.0
+    msg = {
+        "client": client.CLIENT_ID,
+        "settings": settings,
+        "positions": pos0,
+        "tets" if solid else "triangles": tris,
+        "pin_ids": pins,
+        "pins": pos0[pins],
+        "attachment_ids": att,
+        "attachments": pos0[att],
+        "stitches": seams,
+        "stitch_ratios": ratios,
+        "body_faces": body_faces,
+        "body": body0,
+    }
+    if extra["v"] is not None:
+        msg["velocity"] = extra["v"]
+    msg.update({n: a for n, a in extra.items() if a is not None and n != "v"})
+    reply = c.post("/sessions/open", msg)
+    sess = {"session": reply["session"], "quick": quick, "key": key.hexdigest(), "last": 0, "failed": None}
+    sess.update(pins=pins, att=att, warnings=warnings, body_count=len(body0), solve=0.0)
     SESSIONS[asset.sessionId()] = sess
     return sess
 
 
-def advance(sop, sess, k, start):
-    """positions at frame k after the start: stored ones as they are, new ones simulated frame by frame"""
+def advance(sop, asset, sess, k, start):
+    """frame k after the start: stored ones as they are, new ones simulated frame by frame"""
     c = service()
     sess["solve"] = 0.0
     if sess["failed"] is not None and k >= sess["failed"]:
         raise client.Diverged(sess["failed"])
     if k <= sess["last"]:
-        return c.post("/sessions/advance", {"session": sess["session"], "frame": k})["positions"]
-    first = sess["last"] + 1
+        reply = c.post("/sessions/advance", {"session": sess["session"], "frame": k})
+    else:
+        reply = simulate(sop, asset, sess, k, start)
+    if "body" in reply:
+        sess["body"] = (k, reply["body"])
+    return reply
+
+
+def simulate(sop, asset, sess, k, start):
+    c, first = service(), sess["last"] + 1
+    stiffness = {n: asset.parm(n + "_contact_stiffness") for n in ("body", "cloth")}
     with hou.InterruptableOperation(
         "NeDO", long_operation_name="Simulating NeDO cloth", open_interrupt_dialog=True
     ) as op:
@@ -197,8 +350,13 @@ def advance(sop, sess, k, start):
                         f"The collider's point count changes at frame {start + j}. It has to stay the same over time."
                     )
                 msg["body"] = points(collider)
-            if len(sess["pins"]):
-                msg["pins"] = points(sop.inputGeometryAtFrame(start + j, 0))[sess["pins"]]
+            if len(sess["pins"]) or len(sess["att"]):
+                cloth = points(sop.inputGeometryAtFrame(start + j, 0))
+                msg["pins"], msg["attachments"] = cloth[sess["pins"]], cloth[sess["att"]]
+            for name, parm in stiffness.items():  # the contact stiffnesses may be keyframed
+                value = parm.evalAtFrame(start + j)
+                if value != parm.evalAtFrame(start):
+                    msg[name + "_stiffness"] = value
             try:
                 reply = c.post("/sessions/advance", msg)
             except client.Diverged as e:
@@ -206,7 +364,7 @@ def advance(sop, sess, k, start):
                 raise
             sess["last"] = j
             sess["solve"] += reply["solve"]
-    return reply["positions"]
+    return reply
 
 
 def close(asset):
