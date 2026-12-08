@@ -180,11 +180,6 @@ def cook(sop):
                 SESSIONS.pop(asset.sessionId(), None)
                 if attempt:
                     raise
-    except client.Diverged as e:
-        raise hou.NodeError(
-            f"The solve blew up at frame {start + e.frame}. Check that the cloth does not intersect the collider "
-            "at the start frame, then press Reset."
-        ) from None
     except client.ServiceError as e:
         raise hou.NodeError(str(e)) from None
     for text in sess["warnings"]:
@@ -311,7 +306,7 @@ def session(sop, asset, start):
         msg["velocity"] = extra["v"]
     msg.update({n: a for n, a in extra.items() if a is not None and n != "v"})
     reply = c.post("/sessions/open", msg)
-    sess = {"session": reply["session"], "quick": quick, "key": key.hexdigest(), "last": 0, "failed": None}
+    sess = {"session": reply["session"], "quick": quick, "key": key.hexdigest(), "last": 0}
     sess.update(pins=pins, att=att, warnings=warnings, body_count=len(body0), solve=0.0)
     SESSIONS[asset.sessionId()] = sess
     return sess
@@ -321,8 +316,6 @@ def advance(sop, asset, sess, k, start):
     """frame k after the start: stored ones as they are, new ones simulated frame by frame"""
     c = service()
     sess["solve"] = 0.0
-    if sess["failed"] is not None and k >= sess["failed"]:
-        raise client.Diverged(sess["failed"])
     if k <= sess["last"]:
         reply = c.post("/sessions/advance", {"session": sess["session"], "frame": k})
     else:
@@ -357,11 +350,7 @@ def simulate(sop, asset, sess, k, start):
                 value = parm.evalAtFrame(start + j)
                 if value != parm.evalAtFrame(start):
                     msg[name + "_stiffness"] = value
-            try:
-                reply = c.post("/sessions/advance", msg)
-            except client.Diverged as e:
-                sess["failed"] = e.frame
-                raise
+            reply = c.post("/sessions/advance", msg)
             sess["last"] = j
             sess["solve"] += reply["solve"]
     return reply
