@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 from nedo_houdini import wire  # noqa: E402
 
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 4
+SERVICE_VERSION = 5
 
 
 def pid_alive(pid):
@@ -47,11 +47,16 @@ def pick(cls, s, **extra):
     return {**{f.name: s[f.name] for f in fields(cls) if f.name in s}, **extra}
 
 
+class Canceled(Exception):
+    pass
+
+
 class Session:
     """one node's simulation; frame k is k frames after the start frame"""
 
     def __init__(self, nedo, m):
         torch = self.torch = nedo["torch"]
+        self.cancel = threading.Event()  # set from outside the GPU thread, looked at between substeps
         dev = torch.device("cuda")
 
         def t(a, dtype=torch.float32):
@@ -87,7 +92,7 @@ class Session:
             tet_density = None if tet_density is None else tet_density[order].contiguous()
             tet_scale = None if tet_scale is None else tet_scale[order].contiguous()
             stitches, att_ids = inv[stitches].contiguous(), inv[att_ids].contiguous()
-            self.inv_perm = inv
+            self.inv_perm = inv.cpu()
         if solid:
             builder = nedo["TetModelBuilder"](
                 rest, cells, pinned=pinned, tet_density=tet_density, tet_stiffness_scale=tet_scale
@@ -107,7 +112,7 @@ class Session:
             self.solver.energy = nedo["StitchEnergy"](
                 self.solver.energy, stitches, ratios, stiffness, att_ids, float(s["attachment_stiffness"])
             )
-        self.State, self.Control = nedo["State"], nedo["Control"]
+        self.State, self.Control, self.History = nedo["State"], nedo["Control"], nedo["History"]
         body0 = t(m["body"])
         pins0 = t(m["pins"]) if pinned is not None else None
         att0 = t(m["attachments"]) if len(att_ids) else None
@@ -115,30 +120,38 @@ class Session:
         self.joint_config, self.JointBody = None, nedo["JointBody"]
         if s["body_motion"] is not None:
             self.joint_config = nedo["JointBodyConfig"](**s["body_motion"])
-        # frame -> what it starts the next frame from, all on the GPU
-        self.frames = {0: {"pos": pos0, "vel": vel0, "hist": None, "body": body0, "pins": pins0}}
-        self.frames[0].update(att=att0, solved=body0, info={})
+        # frame -> what it starts the next frame from, in RAM: on the GPU they would fill it frame by frame
+        self.frames = {}
+        self.keep(0, pos=pos0, vel=vel0, hist=None, body=body0, pins=pins0, att=att0, solved=body0, info={})
         if self.joint_config is None:
             # capture the CUDA graph now on a throwaway state, so the first frame isn't a second slower
             warm = self.State(pos0.clone(), vel0.clone())
             self.solver.step_many(warm, [self.Control(body0, body0, pins0, att0)] * 2)
         self.restore(0)
 
+    def keep(self, k, **f):
+        for name, v in f.items():
+            if name == "hist" and v is not None:
+                f[name] = tuple(a.cpu() for a in (v.last_gradient, v.last_update, v.log_scale))
+            elif self.torch.is_tensor(v):
+                f[name] = v.cpu()
+        self.frames[k] = f
+
     def restore(self, k):
-        f = self.frames[k]
+        f, t = self.frames[k], self.t
         hist = f["hist"]
         # a new State: edits to a state that lives in the CUDA graph are ignored
         self.state = self.State(
-            f["pos"].clone(),
-            f["vel"].clone(),
-            history=None if hist is None else hist.clone(),
+            t(f["pos"]),
+            t(f["vel"]),
+            history=None if hist is None else self.History(*(t(a) for a in hist)),
             frame=k * self.substeps,
         )
         if self.joint_config is not None:
             # built on the start frame's collider like the first one, then moved to the stored solved one
             targets = None if self.frames[0]["att"] is None else self.joint_targets
             self.joint = self.JointBody(self.solver, self.body0, self.body_faces, self.joint_config, targets)
-            self.joint.positions = f["solved"].clone()
+            self.joint.positions = t(f["solved"])
         self.live = k
 
     def joint_targets(self, body):
@@ -161,7 +174,9 @@ class Session:
             self.restore(k - 1)
         for j in [j for j in self.frames if j >= k]:
             del self.frames[j]
-        torch, prev = self.torch, self.frames[k - 1]
+        torch = self.torch
+        prev = {n: self.frames[k - 1][n] for n in ("body", "pins", "att")}
+        prev = {n: None if v is None else self.t(v) for n, v in prev.items()}
         body = self.t(m["body"])
         pins = self.t(m["pins"]) if prev["pins"] is not None else None
         att = self.t(m["attachments"]) if prev["att"] is not None else None
@@ -177,11 +192,18 @@ class Session:
             controls.append(self.Control(b0, b1, lerp(prev["pins"], pins, w), lerp(prev["att"], att, w)))
             b0 = b1
         info, st = {}, self.state
+        self.live = None  # until the frame is whole
         if self.joint is None:
             stiffness = {n: m[n] for n in ("body_stiffness", "cloth_stiffness") if n in m}
-            terms = self.solver.step_many(st, controls, compute_last_energy=self.compute_energy, **stiffness)
+            # two substeps a call, the rest with the last: a call of one would not run in the CUDA graph
+            cuts = [*range(0, len(controls) - 1, 2), len(controls)]
+            for a, b in zip(cuts, cuts[1:]):
+                self.check_cancel(k)
+                energy = self.compute_energy and b == len(controls)
+                terms = self.solver.step_many(st, controls[a:b], compute_last_energy=energy, **stiffness)
         else:  # one step per call, the attachment targets come from joint_targets
             for i, c in enumerate(controls):
+                self.check_cancel(k)
                 self.targets = c.attachment_targets
                 last = self.compute_energy and i == len(controls) - 1
                 terms = self.joint.step(st, c, compute_energy=last)
@@ -189,10 +211,14 @@ class Session:
         if self.compute_energy:
             info["energy"] = terms
         solved = body if self.joint is None else self.joint.positions.clone()
-        self.frames[k] = {"pos": st.positions.clone(), "vel": st.velocity.clone(), "hist": st.history.clone()}
-        self.frames[k].update(body=body, pins=pins, att=att, solved=solved, info=info)
+        self.keep(k, pos=st.positions, vel=st.velocity, hist=st.history, body=body, pins=pins, att=att)
+        self.frames[k].update(solved=solved.cpu(), info=info)
         self.live = k
         return 1
+
+    def check_cancel(self, k):
+        if self.cancel.is_set():
+            raise Canceled(f"frame {k} was interrupted")
 
 
 class Service:
@@ -217,7 +243,7 @@ class Service:
         from nedo.nn.network import LearnedOptimizer
         from nedo.solver.joint_body import JointBody
         from nedo.solver.solver import Solver
-        from nedo.state import Control, State
+        from nedo.state import Control, History, State
 
         weights = inference_weights(load_checkpoint(os.path.join(NEDO, "checkpoints", "2026-12-05.pt")))
         net = LearnedOptimizer(**weights["config"]["network"]).to("cuda").eval()
@@ -236,6 +262,7 @@ class Service:
             "Solver": Solver,
             "State": State,
             "Control": Control,
+            "History": History,
         }
         print(f"NeDO loaded in {time.perf_counter() - t0:.1f} s", flush=True)
 
@@ -292,8 +319,17 @@ class Service:
             **session.frames[k]["info"],
         }
         if session.joint_config is not None:
-            reply["body"] = session.frames[k]["solved"].cpu().numpy()
+            reply["body"] = session.frames[k]["solved"].numpy()
         return reply
+
+    def request_advance(self, m):
+        """on the request's own thread: a cancel counts from here until the frame is done"""
+        self.session(m["session"]).cancel.clear()
+        return self.run(self.advance, m)
+
+    def cancel(self, sid):
+        """not through the GPU thread, which is busy with the frame to stop"""
+        self.session(sid).cancel.set()
 
     def close(self, sids):
         with self.lock:
@@ -317,7 +353,8 @@ class Service:
     def unregister(self, client_id):
         with self.lock:
             self.clients.pop(client_id, None)
-        self.drop_sessions(client_id)
+        if self.clients:  # with none left the service exits, no need to wait for the GPU to get free
+            self.drop_sessions(client_id)
         print(f"client unregistered: {client_id}, {len(self.clients)} active", flush=True)
 
     def check_lifetime(self):
@@ -326,22 +363,21 @@ class Service:
             gone = [cid for cid, pid in self.clients.items() if not pid_alive(pid)]
             for cid in gone:
                 print(f"client {cid} (pid {self.clients.pop(cid)}) is gone", flush=True)
-        for cid in gone:
-            self.drop_sessions(cid)
         if self.had_clients and not self.clients:
             return "the last Houdini session using the service has exited"
+        for cid in gone:
+            self.drop_sessions(cid)
         if not self.had_clients and time.monotonic() - self.started > 600:
             return "no Houdini session registered within 10 min"
         return None
 
-    def monitor(self, stop):
+    def monitor(self):
         while True:
             time.sleep(1.0)
             reason = self.check_lifetime()
             if reason:
                 print(f"Shutting down: {reason}", flush=True)
-                stop()
-                return
+                os._exit(0)  # at once: a frame still on the GPU would hold its memory until it is done
 
     def health(self):
         return {
@@ -352,6 +388,7 @@ class Service:
             "pid": os.getpid(),
             "clients": len(self.clients),
             "sessions": len(self.sessions),
+            "vram_mb": round(self.nedo["torch"].cuda.memory_allocated() / 2**20, 1) if self.nedo else 0.0,
         }
 
 
@@ -389,7 +426,10 @@ def make_handler(service, server_ref):
                 if self.path == "/sessions/open":
                     reply = service.run(service.open, m)
                 elif self.path == "/sessions/advance":
-                    reply = service.run(service.advance, m)
+                    reply = service.request_advance(m)
+                elif self.path == "/sessions/cancel":
+                    service.cancel(m["session"])
+                    reply = {}
                 elif self.path == "/sessions/close":
                     reply = service.run(service.close, [m["session"]])
                 elif self.path == "/clients/register":
@@ -405,6 +445,8 @@ def make_handler(service, server_ref):
                     return self.send(404, wire.encode({"error": f"unknown path {self.path}"}))
             except LookupError as e:
                 return self.send(404, wire.encode({"error": str(e)}))
+            except Canceled as e:
+                return self.send(409, wire.encode({"error": str(e)}))
             except Exception as e:
                 traceback.print_exc()
                 return self.send(500, wire.encode({"error": f"{type(e).__name__}: {e}"}))
@@ -422,10 +464,11 @@ def main():
     server = Server(("127.0.0.1", args.port), make_handler(service, server_ref))
     server_ref.append(server)
     threading.Thread(target=service.gpu_thread, daemon=True).start()
-    threading.Thread(target=service.monitor, args=(server.shutdown,), daemon=True).start()
+    threading.Thread(target=service.monitor, daemon=True).start()
     print(f"NeDO service listening on http://127.0.0.1:{args.port} (pid {os.getpid()})", flush=True)
     server.serve_forever()
     server.server_close()
+    os._exit(0)  # not waiting for the GPU thread
 
 
 if __name__ == "__main__":

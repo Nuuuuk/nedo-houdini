@@ -1,6 +1,7 @@
 """Cook and callbacks of the NeDO Solver SOP."""
 
 import hashlib
+import threading
 
 import numpy as np
 
@@ -176,9 +177,22 @@ def cook(sop):
             if collider_changed(sop, sess, frame - start, start):
                 close(asset)
                 sess = session(sop, asset, start)
+            k = frame - start
+            if sess.get("stopped") == frame:  # Esc was pressed here: wait for play or another frame
+                k = sess["last"]
+                sop.addWarning(
+                    f"Interrupted. This is frame {start + k}. Play or go to another frame to simulate on."
+                )
+            else:
+                sess.pop("stopped", None)
             try:
-                reply = advance(sop, asset, sess, frame - start, start)
+                reply = advance(sop, asset, sess, k, start)
                 break
+            except hou.OperationInterrupted:
+                sess["stopped"] = frame
+                if hou.isUIAvailable():
+                    hou.playbar.stop()
+                raise
             except (client.SessionLost, client.ServiceGone):  # the service was restarted
                 SESSIONS.pop(asset.sessionId(), None)
                 if attempt:
@@ -208,8 +222,9 @@ def cook_collider(sop):
     if frame <= start or sess is None or "body" not in sess:
         return
     k, body = sess["body"]
-    if k != frame - start:
-        msg = {"session": sess["session"], "frame": frame - start}
+    now = sess["last"] if sess.get("stopped") == frame else frame - start
+    if k != now:
+        msg = {"session": sess["session"], "frame": now}
         try:
             body = service().post("/sessions/advance", msg)["body"]
         except client.ServiceError as e:
@@ -353,9 +368,8 @@ def simulate(sop, asset, sess, k, start):
         "NeDO", long_operation_name="Simulating NeDO cloth", open_interrupt_dialog=True
     ) as op:
         for j in range(first, k + 1):
-            op.updateLongProgress(
-                (j - first) / (k - first + 1), f"Simulating frame {start + j} of {start + k}"
-            )
+            progress = (j - first) / (k - first + 1), f"Simulating frame {start + j} of {start + k}"
+            op.updateLongProgress(*progress)
             msg = {"session": sess["session"], "frame": j, "body": np.empty((0, 3), np.float32)}
             if sess["body_count"]:
                 collider = sop.inputGeometryAtFrame(start + j, 1)
@@ -372,10 +386,36 @@ def simulate(sop, asset, sess, k, start):
                 value = parm.evalAtFrame(start + j)
                 if value != parm.evalAtFrame(start):
                     msg[name + "_stiffness"] = value
-            reply = c.post("/sessions/advance", msg)
+            reply = post_frame(c, op, msg, progress)
             sess["last"] = j
             sess["solve"] += reply["solve"]
     return reply
+
+
+def post_frame(c, op, msg, progress):
+    """a frame simulated on a thread, so Esc is seen while it runs and the service told to stop"""
+    box = {}
+
+    def run():
+        try:
+            box["reply"] = c.post("/sessions/advance", msg)
+        except Exception as e:
+            box["error"] = e
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        while thread.is_alive():
+            thread.join(0.05)
+            op.updateLongProgress(*progress)
+    except hou.OperationInterrupted:
+        while thread.is_alive():  # again and again: the first one may get there before the frame does
+            c.cancel(msg["session"])
+            thread.join(0.2)
+        raise
+    if "error" in box:
+        raise box["error"]
+    return box["reply"]
 
 
 def close(asset):
