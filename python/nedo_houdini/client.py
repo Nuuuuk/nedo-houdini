@@ -14,7 +14,7 @@ from . import wire
 HOST = "127.0.0.1"
 PORT = 47560
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 4
+SERVICE_VERSION = 5
 CLIENT_ID = uuid.uuid4().hex
 MAX_LOG_BYTES = 4_000_000
 
@@ -133,6 +133,16 @@ class Client:
         if resp.status != 200:
             raise ServiceError(f"NeDO service: {reply.get('error')}")
         return reply
+
+    def cancel(self, session):
+        """stops the frame the service is on; on a connection of its own, the usual one waits for that frame"""
+        other = Client(self.port, timeout=5.0)
+        try:
+            other.post("/sessions/cancel", {"session": session})
+        except ServiceError:
+            pass
+        if other.conn is not None:
+            other.conn.close()
 
     def register(self, health):
         if self.registered == health.get("pid"):
