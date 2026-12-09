@@ -1,8 +1,10 @@
 # NeDO Houdini
 
-A Houdini tool for [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo).
+A Houdini implementation for [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo).
 
 One SOP node. Cloth and a collider go in, and NeDO simulates the cloth on your GPU as the timeline plays.
+
+## Demos
 
 <img src="media/01_layers_on_sphere.webp" width="24%"> <img src="media/03_drape_pighead.webp" width="24%"> <img src="media/06_resolution_res_5k.webp" width="24%"> <img src="media/07_squishy_pighead.webp" width="24%"> 
 
@@ -14,7 +16,7 @@ One SOP node. Cloth and a collider go in, and NeDO simulates the cloth on your G
 ## Requirements
 
 - Tested on Windows 11, Houdini 22.0.466
-- NVIDIA GPU with a recent driver (tested on an RTX 3090 Ti)
+- NVIDIA GPU (tested on an RTX 3090 Ti)
 - ~5 GB disk
 
 ## Install
