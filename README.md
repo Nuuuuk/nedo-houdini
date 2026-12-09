@@ -6,6 +6,8 @@ One SOP node. Cloth and a collider go in, and NeDO simulates the cloth on your G
 
 ## Demos
 
+Some of these example scenes are in `examples/demos.hip`.
+
 <img src="media/01_layers_on_sphere.webp" width="24%"> <img src="media/03_drape_pighead.webp" width="24%"> <img src="media/06_resolution_res_5k.webp" width="24%"> <img src="media/07_squishy_pighead.webp" width="24%"> 
 
 <img src="media/04_sewn_layers_electra.webp" width="24%"> <img src="media/09_sewn_characters_capybara.webp" width="24%"> <img src="media/09_sewn_characters_electra.webp" width="24%">
