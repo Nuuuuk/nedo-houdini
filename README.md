@@ -4,6 +4,13 @@ A Houdini implementation for [Neural Deformable Optimizer (NeDO)](https://github
 
 One SOP node. Cloth and a collider go in, and NeDO simulates the cloth on your GPU as the timeline plays.
 
+<table>
+<tr>
+<td width="50%"><video src="https://github.com/user-attachments/assets/e1495f9d-92da-4386-8cbc-7e7057e4a8f2"></video></td>
+<td width="50%"><video src="https://github.com/user-attachments/assets/92c08aea-6938-4b34-825f-c186508726b5"></video></td>
+</tr>
+</table>
+
 ## Demos
 
 Some of these example scenes are in `examples/demos.hip`.
