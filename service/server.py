@@ -21,7 +21,7 @@ from nedo_houdini import wire  # noqa: E402
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 6
+SERVICE_VERSION = 7
 # NeDO's Warp modules that stay out of deterministic mode
 NOT_DETERMINISTIC = (
     "nedo.collision.body",  # only min/max atomics, Warp's deterministic launch fails on its array of structs
@@ -53,26 +53,6 @@ def pid_alive(pid):
 def pick(cls, s, **extra):
     """the settings named like the fields of an upstream config class"""
     return {**{f.name: s[f.name] for f in fields(cls) if f.name in s}, **extra}
-
-
-def keep_warp_graph(IterationGraph, wp):
-    """keeps the wp.Graph upstream drops, it holds the deterministic scratch buffers its CUDA graph uses"""
-    capture = IterationGraph._capture_graph
-
-    def capture_graph(graph, *args):
-        end = wp.capture_end
-
-        def keep(*a, **k):
-            graph.warp_graph = end(*a, **k)
-            return graph.warp_graph
-
-        wp.capture_end = keep
-        try:
-            return capture(graph, *args)
-        finally:
-            wp.capture_end = end
-
-    IterationGraph._capture_graph = capture_graph
 
 
 class Canceled(Exception):
@@ -168,11 +148,12 @@ class Session:
 
     def restore(self, k):
         f, t = self.frames[k], self.t
-        hist = f["hist"]
+        hist, prev = f["hist"], f.get("prev")  # none at the start frame, as in a new State
         # a new State: edits to a state that lives in the CUDA graph are ignored
         self.state = self.State(
             t(f["pos"]),
             t(f["vel"]),
+            previous_velocity=None if prev is None else t(prev),
             history=None if hist is None else self.History(*(t(a) for a in hist)),
             frame=k * self.substeps,
         )
@@ -241,7 +222,7 @@ class Session:
             info["energy"] = terms
         solved = body if self.joint is None else self.joint.positions.clone()
         self.keep(k, pos=st.positions, vel=st.velocity, hist=st.history, body=body, pins=pins, att=att)
-        self.frames[k].update(solved=solved.cpu(), info=info)
+        self.frames[k].update(prev=st.previous_velocity.cpu(), solved=solved.cpu(), info=info)
         self.live = k
         return 1
 
@@ -264,6 +245,8 @@ class Service:
     def load(self):
         t0 = time.perf_counter()
         sys.path.insert(0, NEDO)
+        # the solver imports it only on its first step, its kernels are looked for below
+        import nedo.solver.graph  # noqa: F401
         import torch
         import warp as wp
         from nedo.collision.joint import JointBodyConfig
@@ -272,12 +255,10 @@ class Service:
         from nedo.energy import StitchEnergy
         from nedo.model import ModelBuilder, TetModelBuilder
         from nedo.nn.network import LearnedOptimizer
-        from nedo.solver.graph import IterationGraph
         from nedo.solver.joint_body import JointBody
         from nedo.solver.solver import Solver
         from nedo.state import Control, History, State
 
-        keep_warp_graph(IterationGraph, wp)
         # every Warp module with a NeDO kernel in it; module="unique" kernels each have their own
         found = [mod for name, mod in list(sys.modules.items()) if name.startswith("nedo.")]
         kernels = [v for mod in found for v in vars(mod).values() if isinstance(v, wp.Kernel)]

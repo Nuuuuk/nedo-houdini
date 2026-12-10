@@ -30,7 +30,8 @@ PARMS += (
 )
 PARMS += ("cloth_contact_radius", "cloth_contact_stiffness", "dat_gamma", "query_radius", "filter_rings")
 PARMS += ("rest_exclusion_radius", "stitch_stiffness", "attachment_stiffness", "iterations", "edge_eps")
-TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "predictor_gravity", "cuda_graph")
+PARMS += ("initialization",)  # a menu, its token goes to the solver
+TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "cuda_graph")
 TOGGLES += ("compute_energy", "deterministic")
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
 SESSIONS = {}  # asset node sessionId() -> its session on the service
@@ -315,11 +316,8 @@ def session(sop, asset, start):
     if sess is not None and sess["key"] == key.hexdigest():
         sess["quick"] = quick
         return sess
-    if settings["body_motion"] is not None:
-        if not len(body0):
-            raise hou.NodeError("Body Motion needs a collider.")
-        if len(pins):
-            warnings.append("Body Motion ignores the pin group.")
+    if settings["body_motion"] is not None and not len(body0):
+        raise hou.NodeError("Body Motion needs a collider.")
     close(asset)
     c = service()
     with hou.InterruptableOperation(
