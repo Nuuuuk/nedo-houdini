@@ -30,8 +30,9 @@ PARMS += (
 )
 PARMS += ("cloth_contact_radius", "cloth_contact_stiffness", "dat_gamma", "query_radius", "filter_rings")
 PARMS += ("rest_exclusion_radius", "stitch_stiffness", "attachment_stiffness", "iterations", "edge_eps")
-TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "predictor_gravity", "cuda_graph")
-TOGGLES += ("compute_energy",)
+PARMS += ("initialization",)  # a menu, its token goes to the solver
+TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "cuda_graph")
+TOGGLES += ("compute_energy", "deterministic")
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
 SESSIONS = {}  # asset node sessionId() -> its session on the service
 _service = []
@@ -180,25 +181,32 @@ def cook(sop):
             k = frame - start
             if sess.get("stopped") == frame:  # Esc was pressed here: wait for play or another frame
                 k = sess["last"]
-                sop.addWarning(
-                    f"Interrupted. This is frame {start + k}. Play or go to another frame to simulate on."
-                )
             else:
                 sess.pop("stopped", None)
             try:
                 reply = advance(sop, asset, sess, k, start)
                 break
-            except hou.OperationInterrupted:
+            except hou.OperationInterrupted:  # Esc: the frame stops, the cook ends on the last whole one
                 sess["stopped"] = frame
                 if hou.isUIAvailable():
                     hou.playbar.stop()
-                raise
+                reply = advance(sop, asset, sess, sess["last"], start)
+                break
             except (client.SessionLost, client.ServiceGone):  # the service was restarted
                 SESSIONS.pop(asset.sessionId(), None)
                 if attempt:
                     raise
+    except hou.OperationInterrupted:  # Esc while the service starts or a session opens
+        if hou.isUIAvailable():
+            hou.playbar.stop()
+        sop.addWarning("Interrupted before the simulation started. Play or go to another frame to start it.")
+        return
     except client.ServiceError as e:
         raise hou.NodeError(str(e)) from None
+    if sess.get("stopped") == frame:
+        sop.addWarning(
+            f"Interrupted. This is frame {start + sess['last']}. Play or go to another frame to simulate on."
+        )
     for text in sess["warnings"]:
         sop.addWarning(text)
     pos, geo = reply["positions"], sop.geometry()
@@ -254,7 +262,7 @@ def session(sop, asset, start):
     extra = {n: attrib(cloth0, "point", n, 3) for n in ("rest", "v")}
     if solid:
         extra.update({n: attrib(cloth0, "prim", n, 1) for n in ("tet_density", "tet_stiffness_scale")})
-    stitch0 = sop.inputs()[3].geometry() if asset.input(2) is not None else None  # also a Time Shift
+    stitch0 = sop.inputs()[3].geometry() if asset.input(1) is not None else None  # also a Time Shift
     stitch_ids = None
     if stitch0 is not None:
         stitch_ids = (stitch0.primCount(), stitch0.vertexCount(), repr(stitch0.topologyDataId()))
@@ -308,11 +316,8 @@ def session(sop, asset, start):
     if sess is not None and sess["key"] == key.hexdigest():
         sess["quick"] = quick
         return sess
-    if settings["body_motion"] is not None:
-        if not len(body0):
-            raise hou.NodeError("Body Motion needs a collider.")
-        if len(pins):
-            warnings.append("Body Motion ignores the pin group.")
+    if settings["body_motion"] is not None and not len(body0):
+        raise hou.NodeError("Body Motion needs a collider.")
     close(asset)
     c = service()
     with hou.InterruptableOperation(
@@ -433,3 +438,11 @@ def reset(asset):
         asset.node("solve").cook(force=True)
     except hou.OperationFailed:
         pass  # the node shows its own error
+
+
+def sync_version(asset, old):
+    """a node saved before 1.1 had the collider on input 2 and the stitches on 3, they swap"""
+    if tuple(int(n) for n in (old or "1.0").split(".")) < (1, 1):
+        wired = {c.inputIndex(): (c.inputItem(), c.outputIndex()) for c in asset.inputConnections()}
+        for i, j in ((1, 2), (2, 1)):
+            asset.setInput(i, *wired.get(j, (None, 0)))
