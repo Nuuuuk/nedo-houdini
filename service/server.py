@@ -17,8 +17,16 @@ NEDO = os.path.join(ROOT, ".deps", "nedo")
 sys.path.insert(0, os.path.join(ROOT, "python"))
 from nedo_houdini import wire  # noqa: E402
 
+# cuBLAS reads it when torch first uses it; deterministic sessions need it
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 5
+SERVICE_VERSION = 6
+# NeDO's Warp modules that stay out of deterministic mode
+NOT_DETERMINISTIC = (
+    "nedo.collision.body",  # only min/max atomics, Warp's deterministic launch fails on its array of structs
+    "nedo.energy.kernels",  # only the Compute Energy readout, Warp won't compile its write plus atomic add
+)
 
 
 def pid_alive(pid):
@@ -47,6 +55,26 @@ def pick(cls, s, **extra):
     return {**{f.name: s[f.name] for f in fields(cls) if f.name in s}, **extra}
 
 
+def keep_warp_graph(IterationGraph, wp):
+    """keeps the wp.Graph upstream drops, it holds the deterministic scratch buffers its CUDA graph uses"""
+    capture = IterationGraph._capture_graph
+
+    def capture_graph(graph, *args):
+        end = wp.capture_end
+
+        def keep(*a, **k):
+            graph.warp_graph = end(*a, **k)
+            return graph.warp_graph
+
+        wp.capture_end = keep
+        try:
+            return capture(graph, *args)
+        finally:
+            wp.capture_end = end
+
+    IterationGraph._capture_graph = capture_graph
+
+
 class Canceled(Exception):
     pass
 
@@ -65,6 +93,7 @@ class Session:
         self.t = t
         s, base = m["settings"], nedo["config"]
         self.substeps, self.compute_energy = int(s["substeps"]), bool(s["compute_energy"])
+        self.deterministic = bool(s["deterministic"])
         solid = "tets" in m  # tetrahedra instead of triangles: a soft solid
         if solid:
             TetMaterial = nedo["TetMaterial"]
@@ -230,26 +259,35 @@ class Service:
         self.clients, self.had_clients = {}, False
         self.started = time.monotonic()
         self.lock = threading.Lock()
+        self.deterministic = False
 
     def load(self):
         t0 = time.perf_counter()
         sys.path.insert(0, NEDO)
         import torch
+        import warp as wp
         from nedo.collision.joint import JointBodyConfig
         from nedo.collision.topology import morton_mesh_permutation
         from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_config
         from nedo.energy import StitchEnergy
         from nedo.model import ModelBuilder, TetModelBuilder
         from nedo.nn.network import LearnedOptimizer
+        from nedo.solver.graph import IterationGraph
         from nedo.solver.joint_body import JointBody
         from nedo.solver.solver import Solver
         from nedo.state import Control, History, State
 
+        keep_warp_graph(IterationGraph, wp)
+        # every Warp module with a NeDO kernel in it; module="unique" kernels each have their own
+        found = [mod for name, mod in list(sys.modules.items()) if name.startswith("nedo.")]
+        kernels = [v for mod in found for v in vars(mod).values() if isinstance(v, wp.Kernel)]
         weights = inference_weights(load_checkpoint(os.path.join(NEDO, "checkpoints", "2026-12-05.pt")))
         net = LearnedOptimizer(**weights["config"]["network"]).to("cuda").eval()
         net.load_state_dict(weights["network"])
         self.nedo = {
             "torch": torch,
+            "wp": wp,
+            "warp_modules": {k.module for k in kernels if k.module.name not in NOT_DETERMINISTIC},
             "config": load_config(os.path.join(NEDO, "config.yaml")),
             "net": net,
             "morton": morton_mesh_permutation,
@@ -292,7 +330,19 @@ class Service:
             raise box["error"]
         return box["result"]
 
+    def use_deterministic(self, on):
+        """Warp and torch in the mode of the session whose GPU work comes next"""
+        if on == self.deterministic:
+            return
+        wp = self.nedo["wp"]
+        mode = wp.DeterministicMode.RUN_TO_RUN if on else wp.DeterministicMode.NOT_GUARANTEED
+        for module in self.nedo["warp_modules"]:
+            wp.set_module_options({"deterministic": mode}, module=module)  # reloads at its next launch
+        self.nedo["torch"].use_deterministic_algorithms(on)
+        self.deterministic = on
+
     def open(self, m):
+        self.use_deterministic(bool(m["settings"]["deterministic"]))
         session = Session(self.nedo, m)
         with self.lock:
             sid = next(self.ids)
@@ -307,6 +357,7 @@ class Service:
 
     def advance(self, m):
         session = self.session(m["session"])
+        self.use_deterministic(session.deterministic)
         t0 = time.perf_counter()
         stepped = session.advance(m)
         self.nedo["torch"].cuda.synchronize()
