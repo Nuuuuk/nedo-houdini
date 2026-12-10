@@ -62,10 +62,12 @@ def triangles(geo, what):
     tri.addAttrib(hou.attribType.Point, "__pt", 0)
     tri.setPointIntAttribValuesFromString("__pt", np.arange(tri.pointCount(), dtype=np.int32).tobytes())
     promote = verbs.nodeVerb("attribpromote")
-    promote.setParms({"inname": "__pt", "inclass": 2, "outclass": 3})  # point to vertex
+    # point to primitive as an array, in each triangle's own vertex order. vertex attributes come in the order
+    # the vertices are stored, which Reverse leaves as it was
+    promote.setParms({"inname": "__pt", "inclass": 2, "outclass": 1, "method": 10})
     out = hou.Geometry()
     promote.execute(out, [tri])
-    return np.frombuffer(out.vertexIntAttribValuesAsString("__pt"), np.int32).reshape(-1, 3)
+    return np.array(out.primIntListAttribValues("__pt"), np.int32).reshape(-1, 3)
 
 
 def tetrahedra(geo):
