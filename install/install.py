@@ -21,9 +21,11 @@ VENV_PYTHON = os.path.join(VENV, "Scripts", "python.exe")
 REQUIREMENTS = "install/requirements.txt"
 VENV_STATE = os.path.join(DEPS, "venv_lock.txt")
 NEDO = os.path.join(DEPS, "nedo")
+NEDO_STATE = os.path.join(DEPS, "nedo_commit.txt")
 
 # upstream, pinned and used as it is
-NEDO_URL = "https://github.com/zhojyu/nedo/archive/d8584335350e9171096d852378e55f47f60b82b8.zip"
+NEDO_COMMIT = "50b39c715a5ccbe2599a58eaea6a425e58de780c"
+NEDO_URL = f"https://github.com/zhojyu/nedo/archive/{NEDO_COMMIT}.zip"
 NEDO_FILES = ("nedo", "config.yaml", os.path.join("checkpoints", "2026-12-05.pt"), "LICENSE")
 NEDO_IMPORTS = (
     "nedo.collision.topology",
@@ -228,12 +230,15 @@ def nedo_present(path=NEDO):
     return all(os.path.exists(os.path.join(path, name)) for name in NEDO_FILES)
 
 
+def nedo_done(state, path=NEDO):
+    """.deps/nedo is whole and from the pinned commit"""
+    return state == NEDO_COMMIT and nedo_present(path)
+
+
 def fetch_nedo():
-    """upstream's zip into .deps/nedo, its top folder stripped"""
-    if nedo_present():
+    """upstream's zip into .deps/nedo, its top folder stripped; one from another commit is replaced"""
+    if nedo_done(read_text(NEDO_STATE)):
         return
-    if os.path.exists(NEDO):
-        sys.exit(f"{NEDO} exists but is incomplete. Delete that folder and run Install.bat again.")
     print("NeDO from github.com/zhojyu/nedo", flush=True)
     archive, part = NEDO + ".zip", NEDO + ".part"
     subprocess.run(["curl.exe", "-fL", "-#", "--retry", "3", "-o", archive, NEDO_URL], check=True)
@@ -244,8 +249,11 @@ def fetch_nedo():
     (top,) = os.listdir(part)
     if not nedo_present(os.path.join(part, top)):
         sys.exit("The downloaded NeDO is missing files it should have; run Install.bat again.")
+    if os.path.exists(NEDO):
+        shutil.rmtree(NEDO)
     os.replace(os.path.join(part, top), NEDO)
     os.rmdir(part)
+    write_text(NEDO_STATE, NEDO_COMMIT)
 
 
 def check_env(gpu):
@@ -337,7 +345,8 @@ def main():
         sys.exit(f"No NVIDIA GPU found. NeDO needs an NVIDIA GPU with its driver installed ({DRIVER_URL}).")
     lock_hash = file_hash(os.path.join(ROOT, REQUIREMENTS))
     action = venv_action(VENV, read_text(VENV_STATE), lock_hash)
-    need = (VENV_BYTES if action in ("make", "sync") else 0) + (0 if nedo_present() else DEPS_BYTES)
+    nedo_ok = nedo_done(read_text(NEDO_STATE))
+    need = (VENV_BYTES if action in ("make", "sync") else 0) + (0 if nedo_ok else DEPS_BYTES)
     problem = path_problem(ROOT, long_paths_enabled()) or disk_problem(need, shutil.disk_usage(ROOT).free)
     if problem:
         sys.exit(problem)

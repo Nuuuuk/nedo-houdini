@@ -14,7 +14,7 @@ from . import wire
 HOST = "127.0.0.1"
 PORT = 47560
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 6
+SERVICE_VERSION = 7
 CLIENT_ID = uuid.uuid4().hex
 MAX_LOG_BYTES = 4_000_000
 
