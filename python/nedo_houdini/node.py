@@ -262,7 +262,7 @@ def session(sop, asset, start):
     extra = {n: attrib(cloth0, "point", n, 3) for n in ("rest", "v")}
     if solid:
         extra.update({n: attrib(cloth0, "prim", n, 1) for n in ("tet_density", "tet_stiffness_scale")})
-    stitch0 = sop.inputs()[3].geometry() if asset.input(2) is not None else None  # also a Time Shift
+    stitch0 = sop.inputs()[3].geometry() if asset.input(1) is not None else None  # also a Time Shift
     stitch_ids = None
     if stitch0 is not None:
         stitch_ids = (stitch0.primCount(), stitch0.vertexCount(), repr(stitch0.topologyDataId()))
@@ -438,3 +438,11 @@ def reset(asset):
         asset.node("solve").cook(force=True)
     except hou.OperationFailed:
         pass  # the node shows its own error
+
+
+def sync_version(asset, old):
+    """a node saved before 1.1 had the collider on input 2 and the stitches on 3, they swap"""
+    if tuple(int(n) for n in (old or "1.0").split(".")) < (1, 1):
+        wired = {c.inputIndex(): (c.inputItem(), c.outputIndex()) for c in asset.inputConnections()}
+        for i, j in ((1, 2), (2, 1)):
+            asset.setInput(i, *wired.get(j, (None, 0)))
