@@ -180,25 +180,32 @@ def cook(sop):
             k = frame - start
             if sess.get("stopped") == frame:  # Esc was pressed here: wait for play or another frame
                 k = sess["last"]
-                sop.addWarning(
-                    f"Interrupted. This is frame {start + k}. Play or go to another frame to simulate on."
-                )
             else:
                 sess.pop("stopped", None)
             try:
                 reply = advance(sop, asset, sess, k, start)
                 break
-            except hou.OperationInterrupted:
+            except hou.OperationInterrupted:  # Esc: the frame stops, the cook ends on the last whole one
                 sess["stopped"] = frame
                 if hou.isUIAvailable():
                     hou.playbar.stop()
-                raise
+                reply = advance(sop, asset, sess, sess["last"], start)
+                break
             except (client.SessionLost, client.ServiceGone):  # the service was restarted
                 SESSIONS.pop(asset.sessionId(), None)
                 if attempt:
                     raise
+    except hou.OperationInterrupted:  # Esc while the service starts or a session opens
+        if hou.isUIAvailable():
+            hou.playbar.stop()
+        sop.addWarning("Interrupted before the simulation started. Play or go to another frame to start it.")
+        return
     except client.ServiceError as e:
         raise hou.NodeError(str(e)) from None
+    if sess.get("stopped") == frame:
+        sop.addWarning(
+            f"Interrupted. This is frame {start + sess['last']}. Play or go to another frame to simulate on."
+        )
     for text in sess["warnings"]:
         sop.addWarning(text)
     pos, geo = reply["positions"], sop.geometry()
