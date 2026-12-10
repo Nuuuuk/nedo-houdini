@@ -38,7 +38,7 @@ Uninstall.bat unlinks it and deletes the folder if you say so.
 
 ## Use
 
-NeDO Solver is in SOPs, under NeDO in the Tab menu. Wire the cloth into the first input and the collider into the second. The first frame starts the solver service and loads NeDO (a few seconds longer the very first time).
+NeDO Solver is in SOPs, under NeDO in the Tab menu. Wire the cloth into the first input and the collider into the third. The first frame starts the solver service and loads NeDO (a few seconds longer the very first time).
 
 ### Inputs
 
@@ -50,16 +50,16 @@ NeDO Solver is in SOPs, under NeDO in the Tab menu. Wire the cloth into the firs
   - `rest` point attribute: the rest shape. without it, the shape at Start Frame
   - `v` point attribute: the start velocity
   - `tet_density` and `tet_stiffness_scale` primitive attributes: density and stiffness per tetrahedron
-- second input: the collider, optional. polygons
-  - it should be closed: near holes the solver can mistake inside for outside
-  - the number of points must not change from frame to frame
-  - `Exclude Group`: polygons the cloth does not collide with
-- third input: stitches, optional. open lines of 2 or 3 points, read at Start Frame
+- second input: stitches, optional. open lines of 2 or 3 points, read at Start Frame
   - their point numbers are the cloth's point numbers
   - a line of 2 points pulls its first point onto its second point
   - a line of 3 points pulls its first point onto a spot on the straight line from its second point to its third point
      - the `stitch_ratio` primitive attribute picks that spot: 0 is the second point, 1 is the third point, 0.5 is halfway between them. without the attribute it is 0
   - Vellum Constraints makes them: set it to Stitch Points with Use Closest Primitive off and wire in its second output. its other constraints are skipped
+- third input: the collider, optional. polygons
+  - it should be closed: near holes the solver can mistake inside for outside
+  - the number of points must not change from frame to frame
+  - `Exclude Group`: polygons the cloth does not collide with
 
 ### Outputs
 
@@ -68,11 +68,17 @@ NeDO Solver is in SOPs, under NeDO in the Tab menu. Wire the cloth into the firs
 
 ### Parameters
 
-The parameters are NeDO's own, with its names in brackets and its defaults, except Predictor Gravity.  
+The parameters are NeDO's own, with its names in brackets and its defaults.  
 Every parameter is read at Start Frame and kept for the run. the two contact stiffnesses can be keyframed.
 
 | Parameter | |
 |---|---|
+| **Solver** | |
+| Iterations (iterations) | per step. dense cloth wants more |
+| Initialization (initialization) | the guess each step starts from. Inertial keeps going at the velocity, Gravity adds a step of gravity, Adaptive adds as much of it as the point sped up downward last step |
+| CUDA Graph (cuda_graph) | faster. turn it off only to look into a problem |
+| Deterministic | same result every run, bit for bit. several times slower |
+| Compute Energy (compute_energy) | writes the energy terms as `energy_*` detail attributes |
 | **Cloth** | |
 | Density (density) | mass per area, kg/m² |
 | Stretch (tri_ke), Area (tri_ka) | stretch and area stiffness, N/m |
@@ -103,13 +109,8 @@ Every parameter is read at Start Frame and kept for the run. the two contact sti
 | Stitch Stiffness (stitch_stiffness) | stiffness of the stitches |
 | Attach Group, Attachment Stiffness (attachment_stiffness) | points pulled toward the cloth input by springs. stiffness 0 turns them off |
 | **Body Motion** | |
-| Body Motion (body_motion) | solves the collider with the cloth, so the cloth can hold it back. ignores pins, Damping Rate, Predictor Gravity and CUDA Graph. attached points still aim at the cloth input, where upstream's own driver aims them at the held-back collider. keyframes on the contact stiffnesses have no effect |
+| Body Motion (body_motion) | solves the collider with the cloth, so the cloth can hold it back. ignores Prescribe Pins and CUDA Graph. pins hold to about a millimeter. attached points still aim at the cloth input, where upstream's own driver aims them at the held-back collider. keyframes on the contact stiffnesses have no effect |
 | Refresh Interval (refresh_interval), Self Contact (self_contact), Pair Contact Stiffness (pair_contact_stiffness), Pair Contact Radius (pair_contact_radius) | its contact settings |
-| **Solver** | |
-| Iterations (iterations) | per step. dense cloth wants more |
-| Predictor Gravity (predictor_gravity) | start each step from a guess that includes gravity. on by default, upstream has it off |
-| CUDA Graph (cuda_graph) | faster. turn it off only to look into a problem |
-| Compute Energy (compute_energy) | writes the energy terms as `energy_*` detail attributes |
 | **Advanced** | |
 | Edge Epsilon (edge_eps), VT Buffer Size (vt_buffer_size), EE Buffer Size (ee_buffer_size), Grid Row Reserve (grid_row_reserve), Graph Pair Reserve (graph_pair_reserve) | contact search limits. off is NeDO's default |
 
@@ -119,12 +120,12 @@ The node does not stop a solve that goes bad, it shows what the solver gives. Th
 
 - one material per node. no wind
 - the collider can't change topology, and should be closed
-- two runs of the same scene are close but not identical
+- two runs of the same scene are close but not identical, unless Deterministic is on
 - Windows and NVIDIA only
 
 ## Credits
 
-NeDO is by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin and Anka He Chen: [code](https://github.com/zhojyu/nedo) (Apache License 2.0), [project page](https://zhoujingyu.com/nedo/). The installer fetches NeDO, including its pretrained checkpoint, from upstream at commit `d858433`.
+NeDO is by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin and Anka He Chen: [code](https://github.com/zhojyu/nedo) (Apache License 2.0), [project page](https://zhoujingyu.com/nedo/). The installer fetches NeDO, including its pretrained checkpoint, from upstream at commit `50b39c7`.
 
 ## License
 
