@@ -23,6 +23,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 SERVICE_NAME = "nedo_houdini"
 SERVICE_VERSION = 10
 DEFAULT_CHECKPOINT = "2026-12-05.pt"  # in upstream's checkpoints folder
+GRAB_SLOTS = 256  # the most points a grab holds
 # NeDO's Warp modules that stay out of deterministic mode
 NOT_DETERMINISTIC = (
     "nedo.collision.body",  # only min/max atomics, Warp's deterministic launch fails on its array of structs
@@ -174,8 +175,14 @@ class Session:
             pgroup, pk = t(m["pressure_group"], torch.long), t(m["pressure_stiffness"])
             target = nedo["volumes"](rest, ptris, pgroup, len(pk)) * t(m["pressure_scale"])
             pressure = (ptris, pgroup, target, pk)
-        if distance is not None or pressure is not None:  # inside the stitches, which the solver looks for
-            self.solver.energy = nedo["ExtraEnergy"](self.solver.energy, distance, pressure)
+        # slots a hand can hold points by while the simulation runs; empty ones cost next to nothing
+        self.grab = (
+            pos0.new_zeros(GRAB_SLOTS, dtype=torch.long),
+            pos0.new_zeros((GRAB_SLOTS, 3)),
+            pos0.new_zeros(GRAB_SLOTS),
+        )
+        # inside the stitches, which the solver looks for
+        self.solver.energy = nedo["ExtraEnergy"](self.solver.energy, distance, pressure, self.grab)
         if len(att_k) != len(att_ids):
             raise ValueError(f"{len(att_k)} attachment stiffnesses for {len(att_ids)} attachments")
         # as upstream's with_scene_constraints, row by row: attachments only with a stiffness
@@ -238,6 +245,19 @@ class Session:
     def joint_targets(self, body):
         return self.targets
 
+    def hold(self, m):
+        """the points a hand holds this frame: m["grab"] has ids, targets and stiffness, or is not there"""
+        ids, targets, k = self.grab
+        k.zero_()
+        grab = m.get("grab")
+        if grab is None or not len(grab["ids"]):
+            return
+        held = self.t(grab["ids"], self.torch.long)[: len(ids)]
+        n = len(held)
+        ids[:n] = held if self.inv_perm is None else self.inv_perm.to(held.device)[held]
+        targets[:n] = self.t(grab["targets"]).reshape(-1, 3)[:n]
+        k[:n] = self.t(grab["stiffness"])[:n]
+
     def positions(self, k):
         pos = self.frames[k]["pos"]
         return (pos if self.inv_perm is None else pos[self.inv_perm]).cpu().numpy()
@@ -274,6 +294,7 @@ class Session:
             b0 = b1
         info, st = {}, self.state
         self.live = None  # until the frame is whole
+        self.hold(m)
         if self.joint is None:
             stiffness = {n: m[n] for n in ("body_stiffness", "cloth_stiffness") if n in m}
             # two substeps a call, the rest with the last: a call of one would not run in the CUDA graph

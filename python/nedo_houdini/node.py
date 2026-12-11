@@ -40,6 +40,7 @@ TOGGLES += ("compute_energy", "deterministic")
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
 KINDS = ("nedo_pin", "nedo_attach", "nedo_stitch", "nedo_distance", "nedo_pressure")  # all the Solver reads
 SESSIONS = {}  # asset node sessionId() -> its session on the service
+GRABS = {}  # asset node sessionId() -> the points the NeDO Brush holds: ids, targets, stiffness
 _service = []
 
 
@@ -734,6 +735,8 @@ def advance(sop, asset, sess, k, start):
     """frame k after the start: stored ones as they are, new ones simulated frame by frame"""
     c = service()
     sess["solve"] = 0.0
+    if asset.sessionId() in GRABS and 0 < k <= sess["last"]:
+        sess["last"] = k - 1  # a hand is on it: this frame is simulated again, from the one before
     if k <= sess["last"]:
         reply = c.post("/sessions/advance", {"session": sess["session"], "frame": k})
     else:
@@ -770,6 +773,8 @@ def simulate(sop, asset, sess, k, start):
                     cloth[sess["pins"]],
                     np.concatenate([cloth[sess["att"]], on]),
                 )
+            if asset.sessionId() in GRABS:
+                msg["grab"] = GRABS[asset.sessionId()]
             for name, parm in stiffness.items():  # the contact stiffnesses may be keyframed
                 value = parm.evalAtFrame(start + j)
                 if value != parm.evalAtFrame(start):
