@@ -101,6 +101,10 @@ class Session:
         ptris = t(m.get("pressure_triangles", []), torch.long).reshape(-1, 3)
         tet_density = t(m["tet_density"]) if "tet_density" in m else None
         tet_scale = t(m["tet_stiffness_scale"]) if "tet_stiffness_scale" in m else None
+        # per point of the cloth: density, and what multiplies its stiffness and its bend
+        names = {"cloth_density": "density", "cloth_stiffness_scale": "stiffness_scale"}
+        names["cloth_bend_scale"] = "bend_scale"
+        cloth_values = {arg: t(m[name]) for name, arg in names.items() if name in m}
         pin_ids = m["pin_ids"]  # ascending, the order the solver wants pin targets in
         # groups of points the network scales on their own, see mixed.Grouped; one group is upstream's way
         groups = t(m["groups"], torch.long) if "groups" in m else None
@@ -131,6 +135,7 @@ class Session:
                 tris = tris[torch.argsort(tris.amin(1))].contiguous()
             tet_density = None if tet_density is None else tet_density[order].contiguous()
             tet_scale = None if tet_scale is None else tet_scale[order].contiguous()
+            cloth_values = {arg: a[perm].contiguous() for arg, a in cloth_values.items()}
             stitches, att_ids = inv[stitches].contiguous(), inv[att_ids].contiguous()
             dist, ptris = inv[dist].contiguous(), inv[ptris].contiguous()
             self.inv_perm = inv.cpu()
@@ -147,6 +152,7 @@ class Session:
                 filter_rings=solver.filter_rings,
                 tet_density=tet_density,
                 tet_stiffness_scale=tet_scale,
+                cloth_values=cloth_values,
             )
         else:
             if solid:
@@ -156,6 +162,8 @@ class Session:
             else:
                 builder = nedo["ModelBuilder"](rest, cells, pinned=pinned, stitches=(stitches, ratios))
             self.model = builder.build(material, physics, filter_rings=solver.filter_rings)
+            if not solid:
+                self.model = nedo["mixed"].varied(self.model, **cloth_values)
         self.body_faces = t(m["body_faces"], torch.long)
         self.solver = nedo["Solver"](
             self.model, self.net, self.body_faces, config=solver, prescribe_pins=bool(s["prescribe_pins"])
@@ -254,6 +262,8 @@ class Session:
             return
         held = self.t(grab["ids"], self.torch.long)[: len(ids)]
         n = len(held)
+        if held.min() < 0 or held.max() >= len(self.model.rest):
+            raise ValueError("a held point is not a point of the simulation")
         ids[:n] = held if self.inv_perm is None else self.inv_perm.to(held.device)[held]
         targets[:n] = self.t(grab["targets"]).reshape(-1, 3)[:n]
         k[:n] = self.t(grab["stiffness"])[:n]
@@ -263,20 +273,22 @@ class Session:
         return (pos if self.inv_perm is None else pos[self.inv_perm]).cpu().numpy()
 
     def advance(self, m):
-        """frame k from frame k-1 and the inputs at k, or the stored frame k when no inputs come along"""
+        """frame k from frame k-1 and the inputs at k, or the stored frame k when no inputs come along. With "from"
+        the frame to go on from is named: k itself, while a brush holds on at a frame that does not move"""
         k = int(m["frame"])
         if "body" not in m:
             if k not in self.frames:
                 raise ValueError(f"frame {k} is not simulated")
             return 0
-        if k - 1 not in self.frames:
-            raise ValueError(f"frame {k - 1} is not simulated")
-        if self.live != k - 1:
-            self.restore(k - 1)
+        base = int(m.get("from", k - 1))
+        if base not in self.frames:
+            raise ValueError(f"frame {base} is not simulated")
+        if self.live != base:
+            self.restore(base)
+        torch = self.torch
+        prev = {n: self.frames[base][n] for n in ("body", "pins", "att")}
         for j in [j for j in self.frames if j >= k]:
             del self.frames[j]
-        torch = self.torch
-        prev = {n: self.frames[k - 1][n] for n in ("body", "pins", "att")}
         prev = {n: None if v is None else self.t(v) for n, v in prev.items()}
         body = self.t(m["body"])
         pins = self.pins(m) if prev["pins"] is not None else None

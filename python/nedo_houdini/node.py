@@ -489,18 +489,19 @@ def cook(sop):
                 close(asset)
                 sess = session(sop, asset, start)
             k = frame - start
-            if sess.get("stopped") == frame:  # Esc was pressed here: wait for play or another frame
+            stopped = sess.get("stopped") == frame  # Esc was pressed here: wait for play or another frame
+            if stopped:
                 k = sess["last"]
             else:
                 sess.pop("stopped", None)
             try:
-                reply = advance(sop, asset, sess, k, start)
+                reply = advance(sop, asset, sess, k, start, hand=not stopped)
                 break
             except hou.OperationInterrupted:  # Esc: the frame stops, the cook ends on the last whole one
                 sess["stopped"] = frame
                 if hou.isUIAvailable():
                     hou.playbar.stop()
-                reply = advance(sop, asset, sess, sess["last"], start)
+                reply = advance(sop, asset, sess, sess["last"], start, hand=False)
                 break
             except (client.SessionLost, client.ServiceGone):  # the service was restarted
                 SESSIONS.pop(asset.sessionId(), None)
@@ -580,6 +581,13 @@ def session(sop, asset, start):
     if solid:
         names = ("tet_density", "tet_stiffness_scale", "young_modulus")
         extra.update({n: attrib(cloth0, "prim", n, 1) for n in names})
+    if (
+        mixed or not solid
+    ):  # per point of the cloth; 0 is not set, as a merge leaves it, and takes the Solver's
+        unset = {"cloth_density": settings["density"], "cloth_stiffness_scale": 1.0, "cloth_bend_scale": 1.0}
+        for name, value in unset.items():
+            a = attrib(cloth0, "point", name, 1)
+            extra[name] = None if a is None else np.where(a > 0, a, value).astype(np.float32)
     cons0 = sop.inputs()[3].geometry() if asset.input(1) is not None else None  # also a Time Shift
     cons_ids = None
     if cons0 is not None:
@@ -731,22 +739,28 @@ def session(sop, asset, start):
     return sess
 
 
-def advance(sop, asset, sess, k, start):
-    """frame k after the start: stored ones as they are, new ones simulated frame by frame"""
+def advance(sop, asset, sess, k, start, hand=True):
+    """frame k after the start: stored ones as they are, new ones simulated frame by frame. With a hand on it,
+    the brush's, a stored frame is simulated again; not after Esc, which asks for the stored frame"""
     c = service()
     sess["solve"] = 0.0
-    if asset.sessionId() in GRABS and 0 < k <= sess["last"]:
-        sess["last"] = k - 1  # a hand is on it: this frame is simulated again, from the one before
+    held = hand and asset.sessionId() in GRABS and 0 < k <= sess["last"]
+    stay = held and sess.get("at") == k  # cooked again at the same frame: the simulation goes on in place
+    sess["at"] = k
+    if held:
+        sess["last"] = (
+            k - 1
+        )  # a hand is on it: this frame is simulated again, from the one before or from itself
     if k <= sess["last"]:
         reply = c.post("/sessions/advance", {"session": sess["session"], "frame": k})
     else:
-        reply = simulate(sop, asset, sess, k, start)
+        reply = simulate(sop, asset, sess, k, start, stay)
     if "body" in reply:
         sess["body"] = (k, reply["body"])
     return reply
 
 
-def simulate(sop, asset, sess, k, start):
+def simulate(sop, asset, sess, k, start, stay=False):
     c, first = service(), sess["last"] + 1
     stiffness = {n: asset.parm(n + "_contact_stiffness") for n in ("body", "cloth")}
     with hou.InterruptableOperation(
@@ -775,6 +789,8 @@ def simulate(sop, asset, sess, k, start):
                 )
             if asset.sessionId() in GRABS:
                 msg["grab"] = GRABS[asset.sessionId()]
+            if stay:
+                msg["from"] = j
             for name, parm in stiffness.items():  # the contact stiffnesses may be keyframed
                 value = parm.evalAtFrame(start + j)
                 if value != parm.evalAtFrame(start):

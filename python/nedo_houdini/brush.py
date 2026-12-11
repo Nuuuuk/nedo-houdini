@@ -1,5 +1,6 @@
 """NeDO Brush: grab what the Solver simulates and drag it while the timeline plays. The state hands the Solver the
-points it holds and where they should be; the Solver sends them along with each frame it simulates."""
+points it holds and where they should be; the Solver sends them along with each frame it simulates. At the end of
+the timeline the playback stops and the state cooks the Solver itself, which then simulates on in place."""
 
 import numpy as np
 
@@ -11,7 +12,7 @@ STATE = "nedo_brush"
 SLOTS = 256  # the most points a grab holds, as the service's
 HUD = {
     "title": "NeDO Brush",
-    "desc": "Grab what the solver simulates and drag it. The timeline plays while you hold on.",
+    "desc": "Grab what the solver simulates and drag it. The timeline plays while you hold on, to its end.",
     "icon": "SOP_vellumbrush",
     "rows": [
         {"id": "grab", "label": "Grab and drag", "key": "LMB"},
@@ -123,7 +124,8 @@ class Brush:
                 "weights": weights,
                 "pos": pos.copy(),
             }
-            if not hou.playbar.isPlaying():
+            hou.ui.addEventLoopCallback(self.tick)
+            if not hou.playbar.isPlaying() and not self.at_end():
                 hou.playbar.play()
         if reason in (hou.uiEventReason.Changed, hou.uiEventReason.Picked) or not left:
             self.release()
@@ -139,7 +141,24 @@ class Brush:
         self.show(targets, (1.0, 0.6, 0.1, 1.0))
         return True
 
+    def at_end(self):
+        return hou.frame() >= hou.playbar.playbackRange()[1] - 1
+
+    def tick(self):
+        """while holding on: at the end of the timeline, stop there instead of looping to the start, and cook
+        the Solver again and again, which simulates on in place"""
+        if hou.playbar.isPlaying():
+            if self.at_end():
+                hou.playbar.stop()
+        else:
+            try:
+                self.node.node("solve").cook(force=True)
+            except hou.OperationFailed:  # the error is on the node; let go rather than fail on every tick
+                self.release()
+
     def release(self):
+        if self.held is not None:
+            hou.ui.removeEventLoopCallback(self.tick)
         self.held = None
         if self.node is not None:
             solver.GRABS.pop(self.node.sessionId(), None)
