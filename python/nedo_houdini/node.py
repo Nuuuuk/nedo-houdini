@@ -29,11 +29,12 @@ PARMS += (
     "body_contact_stiffness",
 )
 PARMS += ("cloth_contact_radius", "cloth_contact_stiffness", "dat_gamma", "query_radius", "filter_rings")
-PARMS += ("rest_exclusion_radius", "stitch_stiffness", "attachment_stiffness", "iterations", "edge_eps")
+PARMS += ("rest_exclusion_radius", "iterations", "edge_eps")
 PARMS += ("initialization",)  # a menu, its token goes to the solver
 TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "cuda_graph")
 TOGGLES += ("compute_energy", "deterministic")
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
+KINDS = ("nedo_pin", "nedo_attach", "nedo_stitch", "nedo_distance", "nedo_pressure")  # all the Solver reads
 SESSIONS = {}  # asset node sessionId() -> its session on the service
 _service = []
 
@@ -98,16 +99,29 @@ def closed(tris):
     return bool((counts == 2).all())
 
 
-def group_ids(geo, group, what):
-    if not group:
-        return np.empty(0, np.int64)
-    try:
-        pts = geo.globPoints(group)
-    except hou.OperationFailed:
-        pts = ()
-    if not pts:
-        raise hou.NodeError(f"The {what} group '{group}' is not on the cloth, or it is empty.")
-    return np.unique([p.number() for p in pts]).astype(np.int64)
+def wound(tris, count):
+    """closed and wound one way: every directed edge once, and its reverse once"""
+    e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]).astype(np.int64)
+    ahead, back = e[:, 0] * count + e[:, 1], e[:, 1] * count + e[:, 0]
+    return len(np.unique(ahead)) == len(ahead) and bool(np.isin(back, ahead).all())
+
+
+def volume(pos, tris):
+    """signed volume the triangles enclose, float64, positive when they are wound outward"""
+    a, b, c = pos[tris.T].astype(np.float64)
+    return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum()) / 6
+
+
+def pieces(tris, count):
+    """a number per triangle, the same for the triangles of a piece: those connected by shared points"""
+    root = np.arange(count)
+    a, b = tris[:, 0].repeat(2), tris[:, 1:].ravel()  # each triangle's first point with its other two
+    while (root[a] != root[b]).any():
+        ra, rb = root[a], root[b]
+        np.minimum.at(root, np.maximum(ra, rb), np.minimum(ra, rb))  # the larger root goes under the smaller
+        while (root[root] != root).any():
+            root = root[root]  # every point straight to its root
+    return root[tris[:, 0]]
 
 
 def attrib(geo, kind, name, size):
@@ -123,26 +137,275 @@ def attrib(geo, kind, name, size):
     return np.frombuffer(raw, np.float32).reshape(-1, size) if size > 1 else np.frombuffer(raw, np.float32)
 
 
+def needed(geo, ids, kind):
+    """the stiffness attribute on the primitives ids, an error when one of them has none above 0"""
+    k = attrib(geo, "prim", "stiffness", 1)
+    k = np.zeros(len(ids), np.float32) if k is None else k[ids]
+    if (k <= 0).any():
+        raise hou.NodeError(f"The {kind} primitives need a stiffness above 0, a float primitive attribute.")
+    return k.astype(np.float32)
+
+
 def stitches(geo, count):
-    """(S, 3) point rows and ratios, as upstream: point i tied to (1 - r) * j + r * k"""
-    rows, ratios, skipped = [], [], 0
-    kind = geo.findPrimAttrib("type")  # Vellum Constraints writes every kind of constraint it makes in there
-    vellum = kind is not None and kind.dataType() == hou.attribData.String
+    """nedo_stitch lines: (S, 3) point rows, ratios and stiffnesses, as upstream: point i tied to (1 - r) * j + r * k,
+    and how many were left out"""
+    prims = typed(geo, "nedo_stitch")
+    lines = [
+        p
+        for p in prims
+        if p.type() == hou.primType.Polygon and not p.isClosed() and p.numVertices() in (2, 3)
+    ]
     ratio = geo.findPrimAttrib("stitch_ratio")
-    for prim in geo.prims():
-        # ptprim: a stitch to the closest polygon, 5-point lines upstream has no form for, so they get counted
-        if vellum and prim.attribValue("type") not in ("stitch", "ptprim"):
-            continue
+    rows, ratios = [], []
+    for prim in lines:
         pts = [v.point().number() for v in prim.vertices()]
-        if prim.type() != hou.primType.Polygon or prim.isClosed() or len(pts) not in (2, 3):
-            skipped += 1
-            continue
         rows.append(pts if len(pts) == 3 else pts + pts[1:])
         ratios.append(prim.attribValue(ratio) if ratio is not None and len(pts) == 3 else 0.0)
     rows = np.array(rows, np.int64).reshape(-1, 3)
     if len(rows) and rows.max() >= count:
-        raise hou.NodeError("The stitches use point numbers the cloth does not have.")
-    return rows, np.array(ratios, np.float32), skipped
+        raise hou.NodeError("The nedo_stitch lines use point numbers the cloth does not have.")
+    k = needed(geo, [p.number() for p in lines], "nedo_stitch")
+    return rows, np.array(ratios, np.float32), k, len(prims) - len(lines)
+
+
+def foreign(geo):
+    """an error for every primitive that is not one of KINDS, counted by its type"""
+    a = geo.findPrimAttrib("type")
+    kinds = (
+        geo.primStringAttribValues("type") if a is not None and a.dataType() == hou.attribData.String else ()
+    )
+    kinds = kinds or [""] * geo.primCount()
+    others = {}
+    for t in kinds:
+        if t not in KINDS:
+            others[t] = others.get(t, 0) + 1
+    if others:
+        what = ", ".join(f"{n} {f'of type {t}' if t else 'without a type'}" for t, n in others.items())
+        raise hou.NodeError(
+            f"The Constraints input has {sum(others.values())} primitives that are not NeDO constraints: {what}. "
+            "Make constraints with a NeDO Constraints node."
+        )
+
+
+def typed(geo, kind):
+    """the primitives a string type attribute marks as kind, none without one"""
+    a = geo.findPrimAttrib("type")
+    if a is None or a.dataType() != hou.attribData.String:
+        return []
+    return [geo.prim(i) for i, t in enumerate(geo.primStringAttribValues("type")) if t == kind]
+
+
+def distances(geo, rest):
+    """nedo_distance lines: (D, 2) point pairs, their rest lengths and stiffnesses, and how many were left out"""
+    prims = typed(geo, "nedo_distance")
+    lines = [
+        p for p in prims if p.type() == hou.primType.Polygon and not p.isClosed() and p.numVertices() == 2
+    ]
+    pairs = np.array([[v.point().number() for v in p.vertices()] for p in lines], np.int64).reshape(-1, 2)
+    if len(pairs) and pairs.max() >= len(rest):
+        raise hou.NodeError("The nedo_distance lines use point numbers the cloth does not have.")
+    ids = [p.number() for p in lines]
+    length = attrib(geo, "prim", "restlength", 1)
+    at_rest = np.linalg.norm(rest[pairs[:, 0]] - rest[pairs[:, 1]], axis=1)  # how far apart they are at rest
+    return pairs, given(length, ids, at_rest), needed(geo, ids, "nedo_distance"), len(prims) - len(lines)
+
+
+def given(values, ids, default):
+    """an attribute's values on the primitives ids, default where there is none or it is 0 or less"""
+    # 0 or less is not set: an attribute set on some primitives holds 0 on all the others
+    values = np.zeros(len(ids), np.float32) if values is None else values[ids]
+    return np.where(values > 0, values, default).astype(np.float32)
+
+
+def pressures(geo, tris, rest):
+    """nedo_pressure surfaces: outward triangles, their group, per group stiffness and scale, how many left out"""
+    rows, group, kept, skipped = [np.empty((0, 3), np.int64)], [np.empty(0, np.int64)], [], 0
+    for prim in typed(geo, "nedo_pressure"):
+        pts = np.array([v.point().number() for v in prim.vertices()], np.int64)
+        if len(pts) and pts.max() >= len(rest):
+            raise hou.NodeError("The nedo_pressure primitives use point numbers the cloth does not have.")
+        inside = np.zeros(len(rest), bool)
+        inside[pts] = True
+        surface = tris[inside[tris].all(1)].astype(np.int64)
+        a, b, c = rest[surface.T].astype(np.float64)
+        piece = pieces(surface, len(rest))
+        v = np.bincount(piece, weights=np.einsum("ij,ij->i", a, np.cross(b, c)) / 6)  # each piece's volume
+        if np.abs(v).sum() < 1e-9 or not wound(surface, len(rest)):
+            skipped += 1
+            continue
+        flip = v[piece] < 0  # each closed piece turned outward by its own volume
+        surface[flip] = surface[flip][:, [0, 2, 1]]
+        rows.append(surface)
+        group.append(np.full(len(surface), len(kept), np.int64))
+        kept.append(prim.number())
+    ks = needed(geo, kept, "nedo_pressure")
+    scales = given(attrib(geo, "prim", "restscale", 1), kept, 1.0)  # without one, the volume at rest
+    return np.concatenate(rows), np.concatenate(group), ks, scales, skipped
+
+
+def one_point(geo, kind, count):
+    """the primitives of a kind with exactly 1 point, their points, and how many have another count"""
+    prims = typed(geo, kind)
+    ones = [p for p in prims if p.numVertices() == 1]
+    pts = np.array([p.vertices()[0].point().number() for p in ones], np.int64)
+    if len(pts) and pts.max() >= count:
+        raise hou.NodeError(f"The {kind} primitives use point numbers the cloth does not have.")
+    return ones, pts, len(prims) - len(ones)
+
+
+def left_out(kind, counts):
+    return [f"{n} {kind} primitives {why} and were left out." for why, n in counts.items() if n]
+
+
+def unattached(pts, taken):
+    """the indices of pts on a point not in taken and not before them: the first attachment on a point stays"""
+    seen, first = set(np.asarray(taken).tolist()), []
+    for i, p in enumerate(np.asarray(pts).tolist()):
+        if p not in seen:
+            seen.add(p)
+            first.append(i)
+    return np.array(first, np.int64)
+
+
+def pinned(geo, count):
+    """the hard nedo_pin points; the soft ones, a stiffness above 0, attached to their points on the cloth input,
+    and their stiffnesses; and a warning for those left out"""
+    ones, pts, skipped = one_point(geo, "nedo_pin", count)
+    k = given(attrib(geo, "prim", "stiffness", 1), [p.number() for p in ones], 0.0)
+    soft = np.flatnonzero(k > 0)
+    soft = soft[unattached(pts[soft], [])]
+    counts = {"do not have exactly 1 point": skipped}
+    counts["are on points already attached"] = int((k > 0).sum()) - len(soft)
+    hard = np.unique(pts[k <= 0]).astype(np.int64)
+    return hard, pts[soft].astype(np.int64), k[soft], left_out("nedo_pin", counts)
+
+
+def axes(body, tri):
+    """(A, 3, 3) rows: each triangle's first edge, normal and their cross, unit, zero for a triangle without area"""
+    a, b, c = body[tri.T].astype(np.float64)
+    e, n = b - a, np.cross(b - a, c - a)
+    flat = np.linalg.norm(n, axis=1, keepdims=True) < 1e-12
+    e, n = (
+        np.where(flat, 0, v / np.where(flat, 1, np.linalg.norm(v, axis=1, keepdims=True))) for v in (e, n)
+    )
+    return np.stack([e, n, np.cross(e, n)], 1)
+
+
+def surface(body, tri, weights):
+    """the weighted sums of the collider's triangle points, float64"""
+    return np.einsum("ai,aij->aj", weights, body[tri].astype(np.float64))
+
+
+def targets(body, tri, weights, offsets):
+    """the attachment targets on the collider's points body: surface points plus offsets in the triangles' frames"""
+    return (surface(body, tri, weights) + np.einsum("aij,ai->aj", axes(body, tri), offsets)).astype(
+        np.float32
+    )
+
+
+def target(path, frame):
+    """the points of the SOP at path, an attach target, at a frame"""
+    sop = hou.node(path) if path else None
+    if not isinstance(sop, hou.SopNode):
+        raise hou.NodeError(f"The nedo_attach target_path '{path}' is not a SOP.")
+    try:
+        geo = sop.geometryAtFrame(frame)
+    except hou.OperationFailed:
+        geo = None
+    if geo is None:
+        raise hou.NodeError(f"The attach target {path} does not cook at frame {frame}.")
+    return points(geo)
+
+
+def bodies(sources, frame):
+    """the points of every attach target (path, point count) at a frame, one after another"""
+    found = [np.empty((0, 3), np.float32)]
+    for path, count in sources:
+        found.append(target(path, frame))
+        if len(found[-1]) != count:
+            raise hou.NodeError(
+                f"The point count of the attach target {path} changes at frame {frame}. "
+                "It has to stay the same over time."
+            )
+    return np.concatenate(found)
+
+
+def attached(geo, pos, taken, frame):
+    """nedo_attach points and their stiffnesses, their targets as (path, point count), the targets' points at
+    frame with triangles into them, weights and offsets, as targets() takes them, and a warning per case left out"""
+    ones, pts, skipped = one_point(geo, "nedo_attach", len(pos))
+    counts = {"do not have exactly 1 point": skipped}
+    a = geo.findPrimAttrib("target_path")
+    paths = [
+        p.attribValue(a) if a is not None and a.dataType() == hou.attribData.String else "" for p in ones
+    ]
+    if "" in paths:
+        raise hou.NodeError(
+            "The nedo_attach primitives need a target_path, a string primitive attribute: "
+            "the path of the geometry they attach to."
+        )
+    a = geo.findPrimAttrib("target_pts")
+    weights = attrib(geo, "prim", "target_weights", 3)
+    readable = (
+        a is not None and a.dataType() == hou.attribData.Int and a.isArrayType() and weights is not None
+    )
+    rows = [p.attribValue(a) if readable else () for p in ones]
+    keep = [i for i, t in enumerate(rows) if len(t) == 3]
+    counts["do not have three target_pts and target_weights"] = len(ones) - len(keep)
+    first = unattached(pts[keep], taken)
+    counts["are on points already attached"] = len(keep) - len(first)
+    keep = [keep[j] for j in first]
+    ids = [ones[i].number() for i in keep]
+    k = needed(geo, ids, "nedo_attach")
+    # every target read once, in the order they come; the triangles' point numbers into all of them in a row
+    sources, found, base = {}, [np.empty((0, 3), np.float32)], 0
+    for path in dict.fromkeys(paths[i] for i in keep):
+        found.append(target(path, frame))
+        sources[path] = (base, len(found[-1]))
+        base += len(found[-1])
+    tri = np.array([rows[i] for i in keep], np.int64).reshape(-1, 3)
+    for path, (start, count) in sources.items():
+        on = [j for j, i in enumerate(keep) if paths[i] == path]
+        if (tri[on] >= count).any() or (tri[on] < 0).any():
+            raise hou.NodeError(
+                f"The nedo_attach primitives' target_pts use point numbers the target {path} does not have."
+            )
+        tri[on] += start
+    body = np.concatenate(found)
+    pts = pts[keep].astype(np.int64)
+    w = weights[ids].astype(np.float64) if ids else np.empty((0, 3))
+    length = given(attrib(geo, "prim", "restlength", 1), ids, 0.0)
+    # the offset from the surface point in the triangle's frame, restlength long: none on the surface
+    gap = pos[pts].astype(np.float64) - surface(body, tri, w)
+    far = np.linalg.norm(gap, axis=1)
+    scale = np.where(far > 1e-9, length / np.where(far > 1e-9, far, 1), 0)
+    offsets = np.einsum("aij,aj->ai", axes(body, tri), gap) * scale[:, None]
+    sources = [(path, count) for path, (_, count) in sources.items()]
+    return pts, k, sources, (body, tri, w, offsets), left_out("nedo_attach", counts)
+
+
+def constraints(geo, tris, rest, solid):
+    """distance and pressure as the service takes them, the kinds there are, and a warning per kind left out"""
+    fields, warnings = {}, []
+    pairs, length, k, skipped = distances(geo, rest)
+    if len(pairs):
+        fields.update(distance_pairs=pairs, distance_rest=length, distance_stiffness=k)
+    if skipped:
+        warnings.append(
+            f"{skipped} nedo_distance primitives are not open lines of 2 points and were left out."
+        )
+    if solid:  # tetrahedra have no surface of the cloth's own for a pressure
+        skipped, why = len(typed(geo, "nedo_pressure")), "are on tetrahedra, not cloth,"
+    else:
+        surface, group, k, scale, skipped = pressures(geo, tris, rest)
+        if len(k):
+            fields.update(
+                pressure_triangles=surface, pressure_group=group, pressure_stiffness=k, pressure_scale=scale
+            )
+        why = "are not over a closed, consistently wound part of the cloth enclosing a volume"
+    if skipped:
+        warnings.append(f"{skipped} nedo_pressure primitives {why} and were left out.")
+    return fields, warnings
 
 
 def settings_at(asset, start):
@@ -247,29 +510,45 @@ def digest(a):
 
 
 def collider_changed(sop, sess, k, start):
-    """frame k is simulated, and the collider there is no longer the one it was simulated with"""
-    if k > sess["last"] or not sess["body_count"]:
+    """frame k is simulated, and the collider or an attach target there is no longer what it was simulated with"""
+    if k > sess["last"] or not (sess["body_count"] or sess["sources"]):
         return False
-    collider = sop.inputGeometryAtFrame(start + k, 1)
-    return collider is None or digest(points(collider)) != sess["sent"][k]
+    body = np.empty((0, 3), np.float32)
+    if sess["body_count"]:
+        collider = sop.inputGeometryAtFrame(start + k, 1)
+        if collider is None:
+            return True
+        body = points(collider)
+    return digest(np.concatenate([body, bodies(sess["sources"], start + k)])) != sess["sent"][k]
 
 
 def session(sop, asset, start):
-    """the node's session, opened again when the start-frame inputs, a group or a parameter changed"""
+    """the node's session, opened again when the start-frame inputs, the exclude group or a parameter changed"""
     cloth0 = sop.inputs()[2].geometry()  # the asset's Time Shift: the cloth at the start frame
-    groups = tuple(asset.evalParm(n).strip() for n in ("pingroup", "attachgroup", "excludegroup"))
+    exclude = asset.evalParm("excludegroup").strip()
     settings = settings_at(asset, start)
     pos0 = points(cloth0)
     solid = cloth0.primCount() and cloth0.countPrimType(hou.primType.Tetrahedron) == cloth0.primCount()
     extra = {n: attrib(cloth0, "point", n, 3) for n in ("rest", "v")}
     if solid:
         extra.update({n: attrib(cloth0, "prim", n, 1) for n in ("tet_density", "tet_stiffness_scale")})
-    stitch0 = sop.inputs()[3].geometry() if asset.input(1) is not None else None  # also a Time Shift
-    stitch_ids = None
-    if stitch0 is not None:
-        stitch_ids = (stitch0.primCount(), stitch0.vertexCount(), repr(stitch0.topologyDataId()))
-        stitch_ids += tuple(
-            repr(a.dataId()) for a in stitch0.primAttribs() if a.name() in ("type", "stitch_ratio")
+    cons0 = sop.inputs()[3].geometry() if asset.input(1) is not None else None  # also a Time Shift
+    cons_ids = None
+    if cons0 is not None:
+        cons_ids = (cons0.primCount(), cons0.vertexCount(), repr(cons0.topologyDataId()))
+        cons_ids += tuple(
+            repr(a.dataId())
+            for a in cons0.primAttribs()
+            if a.name()
+            in (
+                "type",
+                "stitch_ratio",
+                "stiffness",
+                "restlength",
+                "restscale",
+                "target_pts",
+                "target_weights",
+            )
         )
     collider0 = sop.inputGeometryAtFrame(start, 1)
     if collider0 is not None and not collider0.pointCount():
@@ -280,20 +559,40 @@ def session(sop, asset, start):
     counts = (cloth0.pointCount(), cloth0.primCount(), cloth0.vertexCount())
     if collider0 is not None:
         counts += (len(body0), collider0.primCount(), repr(collider0.topologyDataId()))
-    quick = (sig.hexdigest(), counts, repr(cloth0.topologyDataId()), stitch_ids, groups, start)
+    quick = (sig.hexdigest(), counts, repr(cloth0.topologyDataId()), cons_ids, exclude, start)
     quick += (tuple(sorted(settings.items())),)
     sess = SESSIONS.get(asset.sessionId())
-    if sess is not None and sess["quick"] == quick:
+    # the attach targets are read by path, not as an input: their points at the start frame are looked at too
+    if (
+        sess is not None
+        and sess["quick"] == quick
+        and digest(bodies(sess["sources"], start)) == sess["targets"]
+    ):
         return sess
     # topology ids also change when the input just cooked again, so look at the triangles themselves
     tris = tetrahedra(cloth0) if solid else triangles(cloth0, "cloth")
-    pins, att = group_ids(cloth0, groups[0], "pin"), group_ids(cloth0, groups[1], "attach")
     seams, ratios, skipped = np.empty((0, 3), np.int64), np.empty(0, np.float32), 0
-    if stitch0 is not None:
-        seams, ratios, skipped = stitches(stitch0, len(pos0))
+    seam_k = np.empty(0, np.float32)
+    penalties, omitted, pins = {}, [], np.empty(0, np.int64)
+    soft, soft_k, glued_pts, glued_k, sources = np.empty(0, np.int64), np.empty(0, np.float32), [], [], []
+    glue = (np.empty((0, 3), np.float32), np.empty((0, 3), np.int64), np.empty((0, 3)), np.empty((0, 3)))
+    if cons0 is not None:
+        foreign(cons0)
+        seams, ratios, seam_k, skipped = stitches(cons0, len(pos0))
+        rest = pos0 if extra["rest"] is None else extra["rest"]
+        penalties, omitted = constraints(cons0, tris, rest, solid)
+        pins, soft, soft_k, more = pinned(cons0, len(pos0))
+        glued_pts, glued_k, sources, glue, also = attached(cons0, pos0, soft, start)
+        omitted += more + also
+    # attachments: the soft pins follow the cloth input, then the nedo_attach ones
+    att_ids = np.concatenate([soft, glued_pts]).astype(np.int64)
+    att_k = np.concatenate([soft_k, glued_k]).astype(np.float32)
     warnings = []
     if skipped:
-        warnings.append(f"{skipped} stitch primitives are not open lines of 2 or 3 points and were left out.")
+        warnings.append(
+            f"{skipped} nedo_stitch primitives are not open lines of 2 or 3 points and were left out."
+        )
+    warnings += omitted
     body_faces = np.empty((0, 3), np.int32)
     if collider0 is not None:
         body_faces = triangles(collider0, "collider")
@@ -301,22 +600,22 @@ def session(sop, asset, start):
             warnings.append(
                 "The collider is not closed. Telling inside from outside may go wrong near its holes."
             )
-        if groups[2]:
+        if exclude:
             try:
-                prims = collider0.globPrims(groups[2])
+                prims = collider0.globPrims(exclude)
             except hou.OperationFailed:
                 prims = ()
             if not prims:
-                raise hou.NodeError(
-                    f"The exclude group '{groups[2]}' is not on the collider, or it is empty."
-                )
+                raise hou.NodeError(f"The exclude group '{exclude}' is not on the collider, or it is empty.")
             kept = hou.Geometry(collider0)
             kept.deletePrims([kept.prim(p.number()) for p in prims], keep_points=True)
             body_faces = triangles(kept, "collider")
-    key = repr(quick[:1] + quick[4:]).encode() + tris.tobytes() + pins.tobytes() + att.tobytes()
-    key = hashlib.blake2b(key + seams.tobytes() + ratios.tobytes() + body_faces.tobytes())
+    key = repr(quick[:1] + quick[4:] + (sources,)).encode() + tris.tobytes() + pins.tobytes()
+    key += b"".join(a.tobytes() for a in [*penalties.values(), *glue, att_ids, att_k])
+    key = hashlib.blake2b(key + seams.tobytes() + ratios.tobytes() + seam_k.tobytes() + body_faces.tobytes())
     if sess is not None and sess["key"] == key.hexdigest():
-        sess["quick"] = quick
+        sess["quick"], sess["targets"] = quick, digest(glue[0])
+        sess["warnings"] = warnings  # what is left out adds nothing to the key, so they may be new
         return sess
     if settings["body_motion"] is not None and not len(body0):
         raise hou.NodeError("Body Motion needs a collider.")
@@ -337,20 +636,24 @@ def session(sop, asset, start):
         "tets" if solid else "triangles": tris,
         "pin_ids": pins,
         "pins": pos0[pins],
-        "attachment_ids": att,
-        "attachments": pos0[att],
+        "attachment_ids": att_ids,
+        "attachments": np.concatenate([pos0[soft], targets(*glue)]),
+        "attachment_stiffness": att_k,
         "stitches": seams,
         "stitch_ratios": ratios,
+        "stitch_stiffness": seam_k,
         "body_faces": body_faces,
         "body": body0,
     }
     if extra["v"] is not None:
         msg["velocity"] = extra["v"]
     msg.update({n: a for n, a in extra.items() if a is not None and n != "v"})
+    msg.update(penalties)
     reply = c.post("/sessions/open", msg)
     sess = {"session": reply["session"], "quick": quick, "key": key.hexdigest(), "last": 0}
-    sess.update(pins=pins, att=att, warnings=warnings, body_count=len(body0), solve=0.0)
-    sess["sent"] = {}  # frame -> digest of the collider it was simulated with
+    sess.update(pins=pins, att=soft, glued=glue[1:], warnings=warnings, body_count=len(body0), solve=0.0)
+    sess.update(sources=sources, targets=digest(glue[0]))
+    sess["sent"] = {}  # frame -> digest of the collider and the attach targets it was simulated with
     SESSIONS[asset.sessionId()] = sess
     return sess
 
@@ -385,10 +688,16 @@ def simulate(sop, asset, sess, k, start):
                         f"The collider's point count changes at frame {start + j}. It has to stay the same over time."
                     )
                 msg["body"] = points(collider)
-                sess["sent"][j] = digest(msg["body"])
-            if len(sess["pins"]) or len(sess["att"]):
+            body = bodies(sess["sources"], start + j)
+            sess["sent"][j] = digest(np.concatenate([msg["body"], body]))
+            if len(sess["pins"]) or len(sess["att"]) or len(sess["glued"][0]):
                 cloth = points(sop.inputGeometryAtFrame(start + j, 0))
-                msg["pins"], msg["attachments"] = cloth[sess["pins"]], cloth[sess["att"]]
+                # the soft pins' targets from the cloth input, the nedo_attach ones on theirs
+                on = targets(body, *sess["glued"])
+                msg["pins"], msg["attachments"] = (
+                    cloth[sess["pins"]],
+                    np.concatenate([cloth[sess["att"]], on]),
+                )
             for name, parm in stiffness.items():  # the contact stiffnesses may be keyframed
                 value = parm.evalAtFrame(start + j)
                 if value != parm.evalAtFrame(start):
@@ -443,11 +752,22 @@ def reset(asset):
 
 
 def sync_version(asset, old):
-    """a node saved before 1.1 had the collider on input 2 and the stitches on 3, they swap"""
-    if tuple(int(n) for n in (old or "1.0").split(".")) < (1, 1):
+    """a node saved before 1.1 had the collider on input 2 and the stitches on 3, they swap. One saved before 1.2
+    has its wires from the collider output, then the second, leave the third. A dot's wire is not yet in the
+    asset's output connections as a hip loads, the dot has it"""
+    old = tuple(int(n) for n in (old or "1.0").split("."))
+    if old < (1, 1):
         wired = {c.inputIndex(): (c.inputItem(), c.outputIndex()) for c in asset.inputConnections()}
         for i, j in ((1, 2), (2, 1)):
             asset.setInput(i, *wired.get(j, (None, 0)))
+    if old < (1, 2):
+        for c in asset.outputConnections():
+            if c.outputIndex() == 1:
+                c.outputItem().setInput(c.inputIndex(), asset, 2)
+        for dot in asset.parent().networkDots():
+            c = dot.inputConnections()
+            if c and c[0].inputItem() == asset and c[0].outputIndex() == 1:
+                dot.setInput(asset, 2)
 
 
 def hide_old_type():
