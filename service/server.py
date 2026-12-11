@@ -21,7 +21,7 @@ from nedo_houdini import wire  # noqa: E402
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 7
+SERVICE_VERSION = 9
 # NeDO's Warp modules that stay out of deterministic mode
 NOT_DETERMINISTIC = (
     "nedo.collision.body",  # only min/max atomics, Warp's deterministic launch fails on its array of structs
@@ -87,6 +87,10 @@ class Session:
         vel0 = t(m["velocity"]) if "velocity" in m else torch.zeros_like(pos0)
         stitches, ratios = t(m["stitches"], torch.long), t(m["stitch_ratios"])
         att_ids = t(m["attachment_ids"], torch.long)
+        stitch_k, att_k = t(m["stitch_stiffness"]), t(m["attachment_stiffness"])  # one per row
+        # penalties upstream doesn't have: distance pairs and closed volumes with a pressure
+        dist = t(m.get("distance_pairs", []), torch.long).reshape(-1, 2)
+        ptris = t(m.get("pressure_triangles", []), torch.long).reshape(-1, 3)
         tet_density = t(m["tet_density"]) if "tet_density" in m else None
         tet_scale = t(m["tet_stiffness_scale"]) if "tet_stiffness_scale" in m else None
         pin_ids = m["pin_ids"]  # ascending, the order the solver wants pin targets in
@@ -101,6 +105,7 @@ class Session:
             tet_density = None if tet_density is None else tet_density[order].contiguous()
             tet_scale = None if tet_scale is None else tet_scale[order].contiguous()
             stitches, att_ids = inv[stitches].contiguous(), inv[att_ids].contiguous()
+            dist, ptris = inv[dist].contiguous(), inv[ptris].contiguous()
             self.inv_perm = inv.cpu()
         if solid:
             builder = nedo["TetModelBuilder"](
@@ -113,18 +118,28 @@ class Session:
         self.solver = nedo["Solver"](
             self.model, nedo["net"], self.body_faces, config=solver, prescribe_pins=bool(s["prescribe_pins"])
         )
-        # as upstream's with_scene_constraints: attachments only with a stiffness
-        if not s["attachment_stiffness"]:
-            att_ids = att_ids[:0]
+        distance = pressure = None
+        if len(dist):
+            distance = (dist, t(m["distance_rest"]), t(m["distance_stiffness"]))
+        if len(ptris):
+            pgroup, pk = t(m["pressure_group"], torch.long), t(m["pressure_stiffness"])
+            target = nedo["volumes"](rest, ptris, pgroup, len(pk)) * t(m["pressure_scale"])
+            pressure = (ptris, pgroup, target, pk)
+        if distance is not None or pressure is not None:  # inside the stitches, which the solver looks for
+            self.solver.energy = nedo["ExtraEnergy"](self.solver.energy, distance, pressure)
+        if len(att_k) != len(att_ids):
+            raise ValueError(f"{len(att_k)} attachment stiffnesses for {len(att_ids)} attachments")
+        # as upstream's with_scene_constraints, row by row: attachments only with a stiffness
+        self.att_rows = (att_k > 0).nonzero().squeeze(1)
+        att_ids, att_k = att_ids[self.att_rows], att_k[self.att_rows]
         if len(stitches) or len(att_ids):
-            stiffness = float(s["stitch_stiffness"]) if len(stitches) else 0.0
-            self.solver.energy = nedo["StitchEnergy"](
-                self.solver.energy, stitches, ratios, stiffness, att_ids, float(s["attachment_stiffness"])
+            self.solver.energy = nedo["StitchRows"](
+                self.solver.energy, stitches, ratios, stitch_k, att_ids, att_k
             )
         self.State, self.Control, self.History = nedo["State"], nedo["Control"], nedo["History"]
         body0 = t(m["body"])
         pins0 = t(m["pins"]) if pinned is not None else None
-        att0 = t(m["attachments"]) if len(att_ids) else None
+        att0 = t(m["attachments"])[self.att_rows] if len(att_ids) else None
         self.body0, self.targets, self.joint = body0, att0, None
         self.joint_config, self.JointBody = None, nedo["JointBody"]
         if s["body_motion"] is not None:
@@ -189,7 +204,7 @@ class Session:
         prev = {n: None if v is None else self.t(v) for n, v in prev.items()}
         body = self.t(m["body"])
         pins = self.t(m["pins"]) if prev["pins"] is not None else None
-        att = self.t(m["attachments"]) if prev["att"] is not None else None
+        att = self.t(m["attachments"])[self.att_rows] if prev["att"] is not None else None
 
         def lerp(a, b, w):
             return None if a is None else torch.lerp(a, b, w)
@@ -252,15 +267,18 @@ class Service:
         from nedo.collision.joint import JointBodyConfig
         from nedo.collision.topology import morton_mesh_permutation
         from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_config
-        from nedo.energy import StitchEnergy
         from nedo.model import ModelBuilder, TetModelBuilder
         from nedo.nn.network import LearnedOptimizer
         from nedo.solver.joint_body import JointBody
         from nedo.solver.solver import Solver
         from nedo.state import Control, History, State
 
+        import extra
+
+        # the CUDA graph rebuilds the stitch energy by this name: ours, with its stiffness per row
+        nedo.solver.graph.StitchEnergy = extra.StitchRows
         # every Warp module with a NeDO kernel in it; module="unique" kernels each have their own
-        found = [mod for name, mod in list(sys.modules.items()) if name.startswith("nedo.")]
+        found = [mod for name, mod in list(sys.modules.items()) if name.startswith("nedo.")] + [extra]
         kernels = [v for mod in found for v in vars(mod).values() if isinstance(v, wp.Kernel)]
         weights = inference_weights(load_checkpoint(os.path.join(NEDO, "checkpoints", "2026-12-05.pt")))
         net = LearnedOptimizer(**weights["config"]["network"]).to("cuda").eval()
@@ -275,7 +293,9 @@ class Service:
             "ModelBuilder": ModelBuilder,
             "TetModelBuilder": TetModelBuilder,
             "TetMaterial": TetMaterial,
-            "StitchEnergy": StitchEnergy,
+            "StitchRows": extra.StitchRows,
+            "ExtraEnergy": extra.ExtraEnergy,
+            "volumes": extra.volumes,
             "JointBody": JointBody,
             "JointBodyConfig": JointBodyConfig,
             "Solver": Solver,
