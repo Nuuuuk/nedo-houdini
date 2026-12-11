@@ -168,6 +168,30 @@ def _grab(
             wp.atomic_add(gradient, ids[row], k[row] * gap)
 
 
+@wp.kernel
+def _wind(
+    x: wp.array[wp.vec3],
+    inertial: wp.array[wp.vec3],
+    current: wp.array[wp.vec3],
+    mass: wp.array[float],
+    wind: wp.array[wp.vec3],
+    dt: float,
+    pull: float,
+    values: wp.array[float],
+    gradient: wp.array[wp.vec3],
+):
+    """a POP Wind's air resistance: over the step each point's velocity goes the part pull of its way to the
+    wind's. inertial - current is the velocity times dt, so this is the force that moves the inertia term's
+    target by that much; no wind, no force"""
+    i = wp.tid()
+    if wp.length_sq(wind[0]) > 0.0:
+        force = mass[i] * pull * (wind[0] * dt - (inertial[i] - current[i])) / (dt * dt)
+        if values.shape[0] > 0:
+            wp.atomic_add(values, 3, -wp.dot(force, x[i]))
+        if gradient.shape[0] > 0:
+            gradient[i] = gradient[i] - force
+
+
 def volumes(x, tris, group, count):
     """the volume of each group, for the target volumes at rest"""
     out = x.new_zeros(count)
@@ -184,9 +208,11 @@ class ExtraEnergy:
     """distance: pairs (n, 2), rest (n,), stiffness (n,), N/m.
     pressure: triangles (m, 3) wound outward, group (m,), per group target volume and stiffness, Pa.
     grab: ids (s,), targets (s, 3), stiffness (s,), N/m: slots a hand holds points by, written in place between
-    steps, so the CUDA graph that read them once keeps reading what is there now."""
+    steps, so the CUDA graph that read them once keeps reading what is there now.
+    wind: point masses (n,), the wind's velocity (1, 3), written in place too, the time step and the part of
+    the way to the wind's velocity a step takes."""
 
-    def __init__(self, base, distance=None, pressure=None, grab=None):
+    def __init__(self, base, distance=None, pressure=None, grab=None, wind=None):
         wp.init()
         self.base = base
         self.launcher = KernelLauncher()
@@ -202,9 +228,9 @@ class ExtraEnergy:
             tris, group, target, k = pressure
             self.pressure = tuple(t.contiguous() for t in (tris, group, target, k))
             self.volume = target.new_zeros(len(target))
-        self.grab = grab
+        self.grab, self.wind = grab, wind
 
-    def _add(self, candidate, values, gradient):
+    def _add(self, candidate, inertial, current, values, gradient):
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
             if self.distance is not None:
                 pairs, rest, k = self.distance
@@ -227,12 +253,29 @@ class ExtraEnergy:
                     len(ids),
                     [(candidate, wp.vec3), ids, (targets, wp.vec3), k, values, (gradient, wp.vec3)],
                 )
+            if self.wind is not None:
+                mass, velocity, dt, pull = self.wind
+                self.launcher.launch(
+                    _wind,
+                    len(mass),
+                    [
+                        (candidate, wp.vec3),
+                        (inertial, wp.vec3),
+                        (current, wp.vec3),
+                        mass,
+                        (velocity, wp.vec3),
+                        dt,
+                        pull,
+                        values,
+                        (gradient, wp.vec3),
+                    ],
+                )
 
     @torch.no_grad()
-    def evaluate(self, candidate, *args, **kwargs):
-        value, terms = self.base.evaluate(candidate, *args, **kwargs)
-        values = candidate.new_zeros(3)
-        self._add(candidate, values, self.empty_vectors)
+    def evaluate(self, candidate, inertial, current, *args, **kwargs):
+        value, terms = self.base.evaluate(candidate, inertial, current, *args, **kwargs)
+        values = candidate.new_zeros(4)
+        self._add(candidate, inertial, current, values, self.empty_vectors)
         if self.distance is not None:
             terms["distance"] = values[0]
         if self.pressure is not None:
@@ -240,7 +283,7 @@ class ExtraEnergy:
         return value + values.sum(), terms
 
     @torch.no_grad()
-    def gradient(self, candidate, *args, **kwargs):
-        gradient = self.base.gradient(candidate, *args, **kwargs)
-        self._add(candidate, self.empty_values, gradient)
+    def gradient(self, candidate, inertial, current, *args, **kwargs):
+        gradient = self.base.gradient(candidate, inertial, current, *args, **kwargs)
+        self._add(candidate, inertial, current, self.empty_values, gradient)
         return gradient

@@ -3,6 +3,7 @@
 import argparse
 import itertools
 import json
+import math
 import os
 import queue
 import sys
@@ -21,7 +22,7 @@ from nedo_houdini import wire  # noqa: E402
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 10
+SERVICE_VERSION = 11
 DEFAULT_CHECKPOINT = "2026-12-05.pt"  # in upstream's checkpoints folder
 GRAB_SLOTS = 256  # the most points a grab holds
 # NeDO's Warp modules that stay out of deterministic mode
@@ -189,8 +190,12 @@ class Session:
             pos0.new_zeros((GRAB_SLOTS, 3)),
             pos0.new_zeros(GRAB_SLOTS),
         )
+        # Wind Drag, per second: the part of its way to the wind's velocity a point's velocity goes in a step
+        pull = 1.0 - math.exp(-s.get("wind_drag", 0.0) * physics.dt)
+        self.wind = pos0.new_zeros((1, 3))  # this frame's wind, written in place as the slots are
+        wind = (self.model.vertex_mass.contiguous(), self.wind, physics.dt, pull) if pull else None
         # inside the stitches, which the solver looks for
-        self.solver.energy = nedo["ExtraEnergy"](self.solver.energy, distance, pressure, self.grab)
+        self.solver.energy = nedo["ExtraEnergy"](self.solver.energy, distance, pressure, self.grab, wind)
         if len(att_k) != len(att_ids):
             raise ValueError(f"{len(att_k)} attachment stiffnesses for {len(att_ids)} attachments")
         # as upstream's with_scene_constraints, row by row: attachments only with a stiffness
@@ -305,6 +310,7 @@ class Session:
             controls.append(self.Control(b0, b1, lerp(prev["pins"], pins, w), lerp(prev["att"], att, w)))
             b0 = b1
         info, st = {}, self.state
+        self.wind[0] = self.t(m["wind"]) if "wind" in m else 0.0
         self.live = None  # until the frame is whole
         self.hold(m)
         if self.joint is None:
