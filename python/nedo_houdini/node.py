@@ -448,3 +448,8 @@ def sync_version(asset, old):
         wired = {c.inputIndex(): (c.inputItem(), c.outputIndex()) for c in asset.inputConnections()}
         for i, j in ((1, 2), (2, 1)):
             asset.setInput(i, *wired.get(j, (None, 0)))
+
+
+def hide_old_type():
+    """a hip from before 1.1.2 brings the old type name back as it loads; OPcustomize has the alias"""
+    hou.hscript("ophide Sop Lei::nedo_houdini::1.0")
