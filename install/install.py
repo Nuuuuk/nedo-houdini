@@ -49,6 +49,7 @@ TOOL_ENTRIES = (
     "Uninstall.bat",
     "README.md",
     "LICENSE",
+    "OPcustomize",
     "install",
     "media",
     "nedo_houdini.json",
