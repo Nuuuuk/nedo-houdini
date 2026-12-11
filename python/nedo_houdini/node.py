@@ -13,12 +13,6 @@ from . import client
 # the solver's parameters, named as upstream; read at the start frame and fixed for the run
 PARMS = (
     "substeps",
-    "density",
-    "tri_ke",
-    "tri_ka",
-    "edge_ke",
-    "tet_density",
-    "young_modulus",
     "poisson_ratio",
 )
 PARMS += (
@@ -38,6 +32,9 @@ PARMS += (
 TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "cuda_graph")
 TOGGLES += ("compute_energy", "deterministic")
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
+# what cloth and solids are made of is set before the Solver, by NeDO Cloth and NeDO Solid, as attributes. These
+# are upstream's own values, for what came without: the attributes are read against them
+MATERIAL = {"density": 0.2, "tet_density": 1000.0, "young_modulus": 1.0e5}
 KINDS = ("nedo_pin", "nedo_attach", "nedo_stitch", "nedo_distance", "nedo_pressure")  # all the Solver reads
 SESSIONS = {}  # asset node sessionId() -> its session on the service
 GRABS = {}  # asset node sessionId() -> the points the NeDO Brush holds: ids, targets, stiffness
@@ -453,6 +450,12 @@ def constraints(geo, tris, rest, solid):
     return fields, warnings
 
 
+def wind_at(asset, frame):
+    """the wind's velocity: Built-in Wind times its speed"""
+    speed = asset.parm("windspeed").evalAtFrame(frame)
+    return tuple(speed * v for v in asset.parmTuple("wind").evalAtFrame(frame))
+
+
 def settings_at(asset, start):
     s = {name: asset.parm(name).evalAtFrame(start) for name in PARMS}
     s.update({name: bool(asset.parm(name).evalAtFrame(start)) for name in TOGGLES})
@@ -472,7 +475,10 @@ def settings_at(asset, start):
             if asset.parm("use_pair_contact_radius").evalAtFrame(start)
             else None,
         }
-    s["fps"] = hou.fps()
+    s.update(MATERIAL)
+    s["wind"], s["wind_drag"] = wind_at(asset, start), asset.parm("winddrag").evalAtFrame(start)
+    # Time Scale: the solver takes its time step from the frame rate
+    s["fps"] = hou.fps() / asset.parm("timescale").evalAtFrame(start)
     return s
 
 
@@ -548,7 +554,8 @@ def cook_collider(sop):
             body = service().post("/sessions/advance", msg)["body"]
         except client.ServiceError as e:
             raise hou.NodeError(str(e)) from None
-    sop.geometry().setPointFloatAttribValuesFromString("P", body.astype(np.float32).tobytes())
+    own = sop.geometry().intrinsicValue("pointcount")  # the ground's points come after the collider's
+    sop.geometry().setPointFloatAttribValuesFromString("P", body[:own].astype(np.float32).tobytes())
 
 
 def digest(a):
@@ -581,9 +588,7 @@ def session(sop, asset, start):
     if solid:
         names = ("tet_density", "tet_stiffness_scale", "young_modulus")
         extra.update({n: attrib(cloth0, "prim", n, 1) for n in names})
-    if (
-        mixed or not solid
-    ):  # per point of the cloth; 0 is not set, as a merge leaves it, and takes the Solver's
+    if mixed or not solid:  # per point of the cloth; 0 is not set, as a merge leaves it, and takes upstream's
         unset = {"cloth_density": settings["density"], "cloth_stiffness_scale": 1.0, "cloth_bend_scale": 1.0}
         for name, value in unset.items():
             a = attrib(cloth0, "point", name, 1)
@@ -638,11 +643,11 @@ def session(sop, asset, start):
         per_tet = {n: extra.pop(n) for n in ("tet_density", "tet_stiffness_scale", "young_modulus")}
         if mixed:
             per_tet = {n: None if a is None else a[is_tet] for n, a in per_tet.items()}
-        # 0 is what a merge gives the pieces that came without the attribute: those take the Solver's value
+        # 0 is what a merge gives the pieces that came without the attribute: those take upstream's value
         unset = {"tet_density": settings["tet_density"], "tet_stiffness_scale": 1.0}
         unset["young_modulus"] = settings["young_modulus"]
         per_tet = {n: None if a is None else np.where(a > 0, a, unset[n]) for n, a in per_tet.items()}
-        if per_tet["young_modulus"] is not None:  # Young's modulus per tetrahedron, in Pa: over the Solver's
+        if per_tet["young_modulus"] is not None:  # Young's modulus per tetrahedron, in Pa: over upstream's
             ratio = per_tet["young_modulus"] / settings["young_modulus"]
             scale = per_tet["tet_stiffness_scale"]
             per_tet["tet_stiffness_scale"] = ratio if scale is None else ratio * scale
@@ -791,6 +796,7 @@ def simulate(sop, asset, sess, k, start, stay=False):
                 msg["grab"] = GRABS[asset.sessionId()]
             if stay:
                 msg["from"] = j
+            msg["wind"] = np.float32(wind_at(asset, start + j))  # may be keyframed too
             for name, parm in stiffness.items():  # the contact stiffnesses may be keyframed
                 value = parm.evalAtFrame(start + j)
                 if value != parm.evalAtFrame(start):

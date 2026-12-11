@@ -9,6 +9,12 @@ import hou
 from . import node as solver
 
 STATE = "nedo_brush"
+# the viewport's shading without and with the wireframe over it, which W goes between
+WIRE = {
+    hou.glShadingType.Smooth: hou.glShadingType.SmoothWire,
+    hou.glShadingType.Flat: hou.glShadingType.FlatWire,
+}
+PLAIN = {wire: plain for plain, wire in WIRE.items()}
 SLOTS = 256  # the most points a grab holds, as the service's
 HUD = {
     "title": "NeDO Brush",
@@ -18,13 +24,35 @@ HUD = {
         {"id": "grab", "label": "Grab and drag", "key": "LMB"},
         {"id": "radius", "label": "Radius", "key": "mousewheel", "value": ""},
         {"id": "strength", "label": "Strength", "key": "Shift mousewheel", "value": ""},
+        {"id": "wire", "label": "Wireframe", "key": "W", "value": ""},
     ],
 }
 
 
-def pick(pos, origin, direction, radius):
-    """the point of pos the ray sees first, and the points within radius of it with a weight that falls to 0 at
-    the radius; None when the ray passes everything by more than the radius"""
+def edges(geo):
+    """(E, 2) points that follow each other around a primitive, polygon or tetrahedron"""
+    tagged = hou.Geometry(geo)
+    tagged.addAttrib(hou.attribType.Point, "__pt", 0)
+    tagged.setPointIntAttribValuesFromString("__pt", np.arange(geo.pointCount(), dtype=np.int32).tobytes())
+    tagged.addAttrib(hou.attribType.Prim, "__prim", 0)
+    tagged.setPrimIntAttribValuesFromString("__prim", np.arange(geo.primCount(), dtype=np.int32).tobytes())
+    promote = hou.sopNodeTypeCategory().nodeVerb("attribpromote")
+    for name, inclass in (("__pt", 2), ("__prim", 1)):  # point and primitive, both to vertex
+        promote.setParms({"inname": name, "inclass": inclass, "outclass": 3})
+        out = hou.Geometry()
+        promote.execute(out, [tagged])
+        tagged = out
+    pt, prim = (np.frombuffer(tagged.vertexIntAttribValuesAsString(n), np.int32) for n in ("__pt", "__prim"))
+    order = np.argsort(prim, kind="stable")  # vertices are not always stored primitive by primitive
+    pts, n = pt[order].astype(np.int64), np.bincount(prim, minlength=geo.primCount())
+    start, i = np.repeat(np.cumsum(n) - n, n), np.arange(len(pts))
+    return np.stack([pts, pts[np.where(i + 1 < start + np.repeat(n, n), i + 1, start)]], 1)
+
+
+def pick(pos, origin, direction, radius, edges):
+    """the point of pos the ray sees first, and the points within radius of it that the mesh joins to it without
+    leaving the radius, with a weight that falls to 0 at the radius: not what lies under it, another piece or a
+    fold of the same one. None when the ray passes everything by more than the radius"""
     rel = pos - origin
     along = rel @ direction
     off = np.linalg.norm(rel - along[:, None] * direction, axis=1)
@@ -34,9 +62,19 @@ def pick(pos, origin, direction, radius):
             break
     else:
         return None
-    center = pos[near[along[near].argmin()]]
+    first = near[along[near].argmin()]
+    center = pos[first]
     d2 = ((pos - center) ** 2).sum(1)
-    ids = np.flatnonzero(d2 < radius * radius)
+    inside = d2 < radius * radius
+    joined = edges[inside[edges].all(1)]
+    reached = np.zeros(len(pos), bool)
+    reached[first] = True
+    while True:
+        count = reached.sum()
+        reached[joined[reached[joined].any(1)]] = True
+        if reached.sum() == count:
+            break
+    ids = np.flatnonzero(reached)
     ids = ids[np.argsort(d2[ids])[:SLOTS]]
     weights = (1 - d2[ids] / (radius * radius)) ** 2
     return center, ids.astype(np.int32), weights.astype(np.float32)
@@ -50,14 +88,27 @@ def on_plane(origin, direction, point, normal):
 class Brush:
     def __init__(self, state_name, scene_viewer):
         self.state_name, self.viewer = state_name, scene_viewer
-        self.node = self.held = None
+        self.node = self.held = self.edges = None
         self.shown = hou.Geometry()
         self.points = hou.GeometryDrawable(scene_viewer, hou.drawableGeometryType.Point, "nedo_brush_points")
         self.points.setParams({"style": hou.drawableGeometryPointStyle.SmoothCircle, "radius": 5})
         self.radius, self.strength = 0.1, 1000.0
+        self.guides = {}
+
+    def shading(self, viewport):
+        return viewport.settings().displaySet(hou.displaySetType.DisplayModel)
+
+    def wired(self):
+        return self.shading(self.viewer.curViewport()).shadedMode() in WIRE.values()
 
     def onEnter(self, kwargs):
         self.node = kwargs["node"]
+        # with the display flag on a later node Houdini draws the Solver's output, the current node's, as a
+        # wireframe over what is displayed. Not while the brush is on: W is the wireframe here
+        for viewport in self.viewer.viewports():
+            settings = viewport.settings()
+            self.guides[viewport.name()] = settings.guideEnabled(hou.viewportGuide.CurrentGeometry)
+            settings.enableGuide(hou.viewportGuide.CurrentGeometry, False)
         self.parms(kwargs)
         self.viewer.hudInfo(template=HUD)
         self.hud()
@@ -70,6 +121,21 @@ class Brush:
 
     def onExit(self, kwargs):
         self.release()
+        for viewport in self.viewer.viewports():  # as it was
+            viewport.settings().enableGuide(
+                hou.viewportGuide.CurrentGeometry, self.guides.get(viewport.name(), True)
+            )
+
+    def onKeyEvent(self, kwargs):
+        if kwargs["ui_event"].device().keyString().lower() != "w":
+            return False
+        on = not self.wired()
+        for viewport in self.viewer.viewports():
+            mode = self.shading(viewport).shadedMode()
+            plain = PLAIN.get(mode, mode if mode in WIRE else hou.glShadingType.Smooth)
+            self.shading(viewport).setShadedMode(WIRE[plain] if on else plain)
+        self.hud()
+        return True
 
     def onParmChangeEvent(self, kwargs):
         self.parms(kwargs)
@@ -80,7 +146,13 @@ class Brush:
         self.strength = kwargs["state_parms"]["strength"]["value"]
 
     def hud(self):
-        self.viewer.hudInfo(values={"radius": f"{self.radius:.3g}", "strength": f"{self.strength:.4g}"})
+        self.viewer.hudInfo(
+            values={
+                "radius": f"{self.radius:.3g}",
+                "strength": f"{self.strength:.4g}",
+                "wire": "on" if self.wired() else "off",
+            }
+        )
 
     def onMouseWheelEvent(self, kwargs):
         device = kwargs["ui_event"].device()
@@ -104,11 +176,12 @@ class Brush:
         origin, direction = self.ray(ui_event)
         if self.held is None:
             geo = self.node.geometry()
-            found = (
-                None
-                if geo is None or not geo.pointCount()
-                else pick(solver.points(geo), origin, direction, self.radius)
-            )
+            found = None
+            if geo is not None and geo.pointCount():
+                shape = (geo.pointCount(), geo.primCount())
+                if self.edges is None or self.edges[0] != shape:  # the same for the whole simulation
+                    self.edges = (shape, edges(geo))
+                found = pick(solver.points(geo), origin, direction, self.radius, self.edges[1])
             if found is None:
                 self.show(None)
                 return False
