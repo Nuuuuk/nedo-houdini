@@ -1,6 +1,7 @@
 """Cook and callbacks of the NeDO Solver SOP."""
 
 import hashlib
+import os
 import threading
 
 import numpy as np
@@ -31,12 +32,27 @@ PARMS += (
 PARMS += ("cloth_contact_radius", "cloth_contact_stiffness", "dat_gamma", "query_radius", "filter_rings")
 PARMS += ("rest_exclusion_radius", "iterations", "edge_eps")
 PARMS += ("initialization",)  # a menu, its token goes to the solver
+PARMS += (
+    "checkpoint",
+)  # a file name in upstream's checkpoints folder or a path; empty is the service's default
 TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "cuda_graph")
 TOGGLES += ("compute_energy", "deterministic")
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
 KINDS = ("nedo_pin", "nedo_attach", "nedo_stitch", "nedo_distance", "nedo_pressure")  # all the Solver reads
 SESSIONS = {}  # asset node sessionId() -> its session on the service
+GRABS = {}  # asset node sessionId() -> the points the NeDO Brush holds: ids, targets, stiffness
 _service = []
+
+
+def checkpoint_menu():
+    """the Checkpoint parameter's menu: the .pt files upstream ships, newest first"""
+    folder = os.path.join(client.root(), ".deps", "nedo", "checkpoints")
+    names = (
+        sorted((f for f in os.listdir(folder) if f.endswith(".pt")), reverse=True)
+        if os.path.isdir(folder)
+        else []
+    )
+    return [x for name in names for x in (name, name)]
 
 
 def service():
@@ -92,6 +108,34 @@ def tetrahedra(geo):
     return tets
 
 
+def split(geo):
+    """the polygons and the tetrahedra of geo as two geometries on all of its points, and which primitives are
+    tetrahedra"""
+    is_tet = np.zeros(geo.primCount(), bool)
+    is_tet[[p.number() for p in geo.globPrims("@intrinsic:typename==Tetrahedron")]] = True
+    cloth, solids = hou.Geometry(geo), hou.Geometry(geo)
+    cloth.deletePrims(cloth.globPrims("@intrinsic:typename==Tetrahedron"), keep_points=True)
+    solids.deletePrims(solids.globPrims("@intrinsic:typename!=Tetrahedron"), keep_points=True)
+    return cloth, solids, is_tet
+
+
+def scale_groups(count, tris, tets, tet_scale, tet_density):
+    """a number per point: the points the network scales together. The cloth is one group. Solids of about the
+    same stiffness and density share one: a stiff solid and a soft one, or a solid and the cloth, each need
+    their own scale. None when there is one group, which is upstream's way"""
+    piece = pieces(tets, count)  # per tetrahedron
+    ones = np.ones(len(tets), np.float32)
+    log = np.log10(
+        np.stack([ones if a is None else np.maximum(a, 1e-30) for a in (tet_scale, tet_density)], 1)
+    )
+    ids, inverse = np.unique(piece, return_inverse=True)
+    mean = np.stack([np.bincount(inverse, log[:, i]) / np.bincount(inverse) for i in (0, 1)], 1)
+    kinds = np.unique(np.round(mean * 2), axis=0, return_inverse=True)[1].reshape(-1)  # half decades
+    groups = np.zeros(count, np.int64)
+    groups[tets] = (kinds[inverse] + (1 if len(tris) else 0))[:, None]
+    return groups if groups.max() else None
+
+
 def closed(tris):
     """every edge shared by exactly two triangles"""
     e = np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1).astype(np.int64)
@@ -115,7 +159,8 @@ def volume(pos, tris):
 def pieces(tris, count):
     """a number per triangle, the same for the triangles of a piece: those connected by shared points"""
     root = np.arange(count)
-    a, b = tris[:, 0].repeat(2), tris[:, 1:].ravel()  # each triangle's first point with its other two
+    # each triangle's first point with its others; tetrahedra do as well
+    a, b = tris[:, 0].repeat(tris.shape[1] - 1), tris[:, 1:].ravel()
     while (root[a] != root[b]).any():
         ra, rb = root[a], root[b]
         np.minimum.at(root, np.maximum(ra, rb), np.minimum(ra, rb))  # the larger root goes under the smaller
@@ -444,18 +489,19 @@ def cook(sop):
                 close(asset)
                 sess = session(sop, asset, start)
             k = frame - start
-            if sess.get("stopped") == frame:  # Esc was pressed here: wait for play or another frame
+            stopped = sess.get("stopped") == frame  # Esc was pressed here: wait for play or another frame
+            if stopped:
                 k = sess["last"]
             else:
                 sess.pop("stopped", None)
             try:
-                reply = advance(sop, asset, sess, k, start)
+                reply = advance(sop, asset, sess, k, start, hand=not stopped)
                 break
             except hou.OperationInterrupted:  # Esc: the frame stops, the cook ends on the last whole one
                 sess["stopped"] = frame
                 if hou.isUIAvailable():
                     hou.playbar.stop()
-                reply = advance(sop, asset, sess, sess["last"], start)
+                reply = advance(sop, asset, sess, sess["last"], start, hand=False)
                 break
             except (client.SessionLost, client.ServiceGone):  # the service was restarted
                 SESSIONS.pop(asset.sessionId(), None)
@@ -528,10 +574,20 @@ def session(sop, asset, start):
     exclude = asset.evalParm("excludegroup").strip()
     settings = settings_at(asset, start)
     pos0 = points(cloth0)
-    solid = cloth0.primCount() and cloth0.countPrimType(hou.primType.Tetrahedron) == cloth0.primCount()
+    tet_count = cloth0.countPrimType(hou.primType.Tetrahedron)
+    solid = tet_count > 0  # tetrahedra are solids, polygons cloth; both may come in one geometry
+    mixed = solid and tet_count != cloth0.primCount()
     extra = {n: attrib(cloth0, "point", n, 3) for n in ("rest", "v")}
     if solid:
-        extra.update({n: attrib(cloth0, "prim", n, 1) for n in ("tet_density", "tet_stiffness_scale")})
+        names = ("tet_density", "tet_stiffness_scale", "young_modulus")
+        extra.update({n: attrib(cloth0, "prim", n, 1) for n in names})
+    if (
+        mixed or not solid
+    ):  # per point of the cloth; 0 is not set, as a merge leaves it, and takes the Solver's
+        unset = {"cloth_density": settings["density"], "cloth_stiffness_scale": 1.0, "cloth_bend_scale": 1.0}
+        for name, value in unset.items():
+            a = attrib(cloth0, "point", name, 1)
+            extra[name] = None if a is None else np.where(a > 0, a, value).astype(np.float32)
     cons0 = sop.inputs()[3].geometry() if asset.input(1) is not None else None  # also a Time Shift
     cons_ids = None
     if cons0 is not None:
@@ -570,7 +626,31 @@ def session(sop, asset, start):
     ):
         return sess
     # topology ids also change when the input just cooked again, so look at the triangles themselves
-    tris = tetrahedra(cloth0) if solid else triangles(cloth0, "cloth")
+    tets = np.empty((0, 4), np.int32)
+    if mixed:
+        cloth_part, solid_part, is_tet = split(cloth0)
+        tris, tets = triangles(cloth_part, "first input, apart from its tetrahedra,"), tetrahedra(solid_part)
+    elif solid:
+        tris, tets = np.empty((0, 3), np.int32), tetrahedra(cloth0)
+    else:
+        tris = triangles(cloth0, "cloth")
+    if solid:
+        per_tet = {n: extra.pop(n) for n in ("tet_density", "tet_stiffness_scale", "young_modulus")}
+        if mixed:
+            per_tet = {n: None if a is None else a[is_tet] for n, a in per_tet.items()}
+        # 0 is what a merge gives the pieces that came without the attribute: those take the Solver's value
+        unset = {"tet_density": settings["tet_density"], "tet_stiffness_scale": 1.0}
+        unset["young_modulus"] = settings["young_modulus"]
+        per_tet = {n: None if a is None else np.where(a > 0, a, unset[n]) for n, a in per_tet.items()}
+        if per_tet["young_modulus"] is not None:  # Young's modulus per tetrahedron, in Pa: over the Solver's
+            ratio = per_tet["young_modulus"] / settings["young_modulus"]
+            scale = per_tet["tet_stiffness_scale"]
+            per_tet["tet_stiffness_scale"] = ratio if scale is None else ratio * scale
+        per_tet = {n: None if a is None else a.astype(np.float32) for n, a in per_tet.items()}
+        extra.update({n: per_tet[n] for n in ("tet_density", "tet_stiffness_scale")})
+        groups = scale_groups(len(pos0), tris, tets, extra["tet_stiffness_scale"], extra["tet_density"])
+        if groups is not None:
+            extra["groups"] = groups
     seams, ratios, skipped = np.empty((0, 3), np.int64), np.empty(0, np.float32), 0
     seam_k = np.empty(0, np.float32)
     penalties, omitted, pins = {}, [], np.empty(0, np.int64)
@@ -580,7 +660,7 @@ def session(sop, asset, start):
         foreign(cons0)
         seams, ratios, seam_k, skipped = stitches(cons0, len(pos0))
         rest = pos0 if extra["rest"] is None else extra["rest"]
-        penalties, omitted = constraints(cons0, tris, rest, solid)
+        penalties, omitted = constraints(cons0, tris, rest, solid and not mixed)
         pins, soft, soft_k, more = pinned(cons0, len(pos0))
         glued_pts, glued_k, sources, glue, also = attached(cons0, pos0, soft, start)
         omitted += more + also
@@ -610,7 +690,7 @@ def session(sop, asset, start):
             kept = hou.Geometry(collider0)
             kept.deletePrims([kept.prim(p.number()) for p in prims], keep_points=True)
             body_faces = triangles(kept, "collider")
-    key = repr(quick[:1] + quick[4:] + (sources,)).encode() + tris.tobytes() + pins.tobytes()
+    key = repr(quick[:1] + quick[4:] + (sources,)).encode() + tris.tobytes() + tets.tobytes() + pins.tobytes()
     key += b"".join(a.tobytes() for a in [*penalties.values(), *glue, att_ids, att_k])
     key = hashlib.blake2b(key + seams.tobytes() + ratios.tobytes() + seam_k.tobytes() + body_faces.tobytes())
     if sess is not None and sess["key"] == key.hexdigest():
@@ -633,7 +713,8 @@ def session(sop, asset, start):
         "client": client.CLIENT_ID,
         "settings": settings,
         "positions": pos0,
-        "tets" if solid else "triangles": tris,
+        **({"tets": tets} if solid else {}),
+        **({"triangles": tris} if len(tris) or not solid else {}),
         "pin_ids": pins,
         "pins": pos0[pins],
         "attachment_ids": att_ids,
@@ -658,20 +739,28 @@ def session(sop, asset, start):
     return sess
 
 
-def advance(sop, asset, sess, k, start):
-    """frame k after the start: stored ones as they are, new ones simulated frame by frame"""
+def advance(sop, asset, sess, k, start, hand=True):
+    """frame k after the start: stored ones as they are, new ones simulated frame by frame. With a hand on it,
+    the brush's, a stored frame is simulated again; not after Esc, which asks for the stored frame"""
     c = service()
     sess["solve"] = 0.0
+    held = hand and asset.sessionId() in GRABS and 0 < k <= sess["last"]
+    stay = held and sess.get("at") == k  # cooked again at the same frame: the simulation goes on in place
+    sess["at"] = k
+    if held:
+        sess["last"] = (
+            k - 1
+        )  # a hand is on it: this frame is simulated again, from the one before or from itself
     if k <= sess["last"]:
         reply = c.post("/sessions/advance", {"session": sess["session"], "frame": k})
     else:
-        reply = simulate(sop, asset, sess, k, start)
+        reply = simulate(sop, asset, sess, k, start, stay)
     if "body" in reply:
         sess["body"] = (k, reply["body"])
     return reply
 
 
-def simulate(sop, asset, sess, k, start):
+def simulate(sop, asset, sess, k, start, stay=False):
     c, first = service(), sess["last"] + 1
     stiffness = {n: asset.parm(n + "_contact_stiffness") for n in ("body", "cloth")}
     with hou.InterruptableOperation(
@@ -698,6 +787,10 @@ def simulate(sop, asset, sess, k, start):
                     cloth[sess["pins"]],
                     np.concatenate([cloth[sess["att"]], on]),
                 )
+            if asset.sessionId() in GRABS:
+                msg["grab"] = GRABS[asset.sessionId()]
+            if stay:
+                msg["from"] = j
             for name, parm in stiffness.items():  # the contact stiffnesses may be keyframed
                 value = parm.evalAtFrame(start + j)
                 if value != parm.evalAtFrame(start):

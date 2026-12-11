@@ -149,6 +149,25 @@ def _pressure(
         wp.atomic_add(gradient, ic, p * wp.cross(a, b))
 
 
+@wp.kernel
+def _grab(
+    x: wp.array[wp.vec3],
+    ids: wp.array[wp.int64],
+    targets: wp.array[wp.vec3],
+    k: wp.array[float],
+    values: wp.array[float],
+    gradient: wp.array[wp.vec3],
+):
+    """0.5 k |x - target|^2 per slot; a slot with k 0 holds nothing"""
+    row = wp.tid()
+    if k[row] > 0.0:
+        gap = x[ids[row]] - targets[row]
+        if values.shape[0] > 0:
+            wp.atomic_add(values, 2, 0.5 * k[row] * wp.dot(gap, gap))
+        if gradient.shape[0] > 0:
+            wp.atomic_add(gradient, ids[row], k[row] * gap)
+
+
 def volumes(x, tris, group, count):
     """the volume of each group, for the target volumes at rest"""
     out = x.new_zeros(count)
@@ -163,13 +182,15 @@ def volumes(x, tris, group, count):
 
 class ExtraEnergy:
     """distance: pairs (n, 2), rest (n,), stiffness (n,), N/m.
-    pressure: triangles (m, 3) wound outward, group (m,), per group target volume and stiffness, Pa."""
+    pressure: triangles (m, 3) wound outward, group (m,), per group target volume and stiffness, Pa.
+    grab: ids (s,), targets (s, 3), stiffness (s,), N/m: slots a hand holds points by, written in place between
+    steps, so the CUDA graph that read them once keeps reading what is there now."""
 
-    def __init__(self, base, distance=None, pressure=None):
+    def __init__(self, base, distance=None, pressure=None, grab=None):
         wp.init()
         self.base = base
         self.launcher = KernelLauncher()
-        like = next(t for t in (*(distance or ()), *(pressure or ())) if torch.is_tensor(t))
+        like = next(t for t in (*(distance or ()), *(pressure or ()), *(grab or ())) if torch.is_tensor(t))
         self.empty_values = like.new_empty(0, dtype=torch.float32)
         self.empty_vectors = like.new_empty((0, 3), dtype=torch.float32)
         self.distance = None
@@ -181,6 +202,7 @@ class ExtraEnergy:
             tris, group, target, k = pressure
             self.pressure = tuple(t.contiguous() for t in (tris, group, target, k))
             self.volume = target.new_zeros(len(target))
+        self.grab = grab
 
     def _add(self, candidate, values, gradient):
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
@@ -198,11 +220,18 @@ class ExtraEnergy:
                     len(tris),
                     [(candidate, wp.vec3), tris, group, self.volume, target, k, values, (gradient, wp.vec3)],
                 )
+            if self.grab is not None:
+                ids, targets, k = self.grab
+                self.launcher.launch(
+                    _grab,
+                    len(ids),
+                    [(candidate, wp.vec3), ids, (targets, wp.vec3), k, values, (gradient, wp.vec3)],
+                )
 
     @torch.no_grad()
     def evaluate(self, candidate, *args, **kwargs):
         value, terms = self.base.evaluate(candidate, *args, **kwargs)
-        values = candidate.new_zeros(2)
+        values = candidate.new_zeros(3)
         self._add(candidate, values, self.empty_vectors)
         if self.distance is not None:
             terms["distance"] = values[0]
