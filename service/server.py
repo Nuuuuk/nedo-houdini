@@ -22,6 +22,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 SERVICE_NAME = "nedo_houdini"
 SERVICE_VERSION = 10
+DEFAULT_CHECKPOINT = "2026-12-05.pt"  # in upstream's checkpoints folder
 # NeDO's Warp modules that stay out of deterministic mode
 NOT_DETERMINISTIC = (
     "nedo.collision.body",  # only min/max atomics, Warp's deterministic launch fails on its array of structs
@@ -72,6 +73,8 @@ class Session:
 
         self.t = t
         s, base = m["settings"], nedo["config"]
+        self.State, self.Control, self.History = nedo["State"], nedo["Control"], nedo["History"]
+        self.net = nedo["network"](s.get("checkpoint") or "")
         self.substeps, self.compute_energy = int(s["substeps"]), bool(s["compute_energy"])
         self.deterministic = bool(s["deterministic"])
         solid = "tets" in m  # tetrahedra: a soft solid
@@ -154,7 +157,7 @@ class Session:
             self.model = builder.build(material, physics, filter_rings=solver.filter_rings)
         self.body_faces = t(m["body_faces"], torch.long)
         self.solver = nedo["Solver"](
-            self.model, nedo["net"], self.body_faces, config=solver, prescribe_pins=bool(s["prescribe_pins"])
+            self.model, self.net, self.body_faces, config=solver, prescribe_pins=bool(s["prescribe_pins"])
         )
         if mixed:
             nedo["mixed"].enable_cloth(self.solver.energy)
@@ -162,7 +165,7 @@ class Session:
         if groups is not None:
             ends = torch.bincount(groups).cumsum(0).tolist()
             edges = self.model.edges if self.model.graph_edges is None else self.model.graph_edges
-            self.grouped = grouped = nedo["mixed"].Grouped(nedo["net"], edges, list(zip([0, *ends], ends)))
+            self.grouped = grouped = nedo["mixed"].Grouped(self.net, edges, list(zip([0, *ends], ends)))
             self.solver.inference_network = lambda: grouped
         distance = pressure = None
         if len(dist):
@@ -182,8 +185,6 @@ class Session:
             self.solver.energy = nedo["StitchRows"](
                 self.solver.energy, stitches, ratios, stitch_k, att_ids, att_k
             )
-        self.State, self.Control, self.History = nedo["State"], nedo["Control"], nedo["History"]
-        self.net = nedo["net"]
         body0 = t(m["body"])
         pins0 = self.pins(m) if pinned is not None else None
         att0 = t(m["attachments"])[self.att_rows] if len(att_ids) else None
@@ -336,19 +337,28 @@ class Service:
         # every Warp module with a NeDO kernel in it; module="unique" kernels each have their own
         found = [mod for name, mod in list(sys.modules.items()) if name.startswith("nedo.")] + [extra]
         kernels = [v for mod in found for v in vars(mod).values() if isinstance(v, wp.Kernel)]
-        weights = inference_weights(
-            load_checkpoint(
-                os.path.join(NEDO, "checkpoints", os.environ.get("NEDO_CHECKPOINT", "2026-12-05.pt"))
-            )
-        )
-        net = LearnedOptimizer(**weights["config"]["network"]).to("cuda").eval()
-        net.load_state_dict(weights["network"])
+        nets = {}
+
+        def network(name=""):
+            """the network of a checkpoint: a file name in upstream's checkpoints folder, or a full path"""
+            path = os.path.join(NEDO, "checkpoints", name or DEFAULT_CHECKPOINT)
+            if not os.path.isfile(path):
+                raise ValueError(f"no checkpoint at {path}")
+            key = (os.path.normcase(os.path.abspath(path)), os.path.getmtime(path))
+            if key not in nets:
+                weights = inference_weights(load_checkpoint(path))
+                net = LearnedOptimizer(**weights["config"]["network"]).to("cuda").eval()
+                net.load_state_dict(weights["network"])
+                nets[key] = net
+            return nets[key]
+
+        network()
         self.nedo = {
             "torch": torch,
             "wp": wp,
             "warp_modules": {k.module for k in kernels if k.module.name not in NOT_DETERMINISTIC},
             "config": load_config(os.path.join(NEDO, "config.yaml")),
-            "net": net,
+            "network": network,
             "morton": morton_mesh_permutation,
             "ModelBuilder": ModelBuilder,
             "TetModelBuilder": TetModelBuilder,

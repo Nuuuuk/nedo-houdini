@@ -1,6 +1,7 @@
 """Cook and callbacks of the NeDO Solver SOP."""
 
 import hashlib
+import os
 import threading
 
 import numpy as np
@@ -31,12 +32,26 @@ PARMS += (
 PARMS += ("cloth_contact_radius", "cloth_contact_stiffness", "dat_gamma", "query_radius", "filter_rings")
 PARMS += ("rest_exclusion_radius", "iterations", "edge_eps")
 PARMS += ("initialization",)  # a menu, its token goes to the solver
+PARMS += (
+    "checkpoint",
+)  # a file name in upstream's checkpoints folder or a path; empty is the service's default
 TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "cuda_graph")
 TOGGLES += ("compute_energy", "deterministic")
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
 KINDS = ("nedo_pin", "nedo_attach", "nedo_stitch", "nedo_distance", "nedo_pressure")  # all the Solver reads
 SESSIONS = {}  # asset node sessionId() -> its session on the service
 _service = []
+
+
+def checkpoint_menu():
+    """the Checkpoint parameter's menu: the .pt files upstream ships, newest first"""
+    folder = os.path.join(client.root(), ".deps", "nedo", "checkpoints")
+    names = (
+        sorted((f for f in os.listdir(folder) if f.endswith(".pt")), reverse=True)
+        if os.path.isdir(folder)
+        else []
+    )
+    return [x for name in names for x in (name, name)]
 
 
 def service():
@@ -605,7 +620,7 @@ def session(sop, asset, start):
     tets = np.empty((0, 4), np.int32)
     if mixed:
         cloth_part, solid_part, is_tet = split(cloth0)
-        tris, tets = triangles(cloth_part, "cloth"), tetrahedra(solid_part)
+        tris, tets = triangles(cloth_part, "first input, apart from its tetrahedra,"), tetrahedra(solid_part)
     elif solid:
         tris, tets = np.empty((0, 3), np.int32), tetrahedra(cloth0)
     else:

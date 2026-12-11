@@ -104,7 +104,9 @@ class Grouped:
             e = edges[group[edges[:, 0]] == g] - a
             loops = torch.arange(b - a, device=edges.device).expand(2, -1)
             graph = MeshGraph.build(torch.cat((e.T, e.T.flip(0), loops), dim=1), b - a)
-            self.parts.append((a, b, FusedOptimizer(network, graph, b - a)))
+            # the fused kernels are for upstream's network size; another one runs as it is
+            fused = FusedOptimizer(network, graph, b - a) if FusedOptimizer.supports(network) else network
+            self.parts.append((a, b, fused, graph))
 
     def history(self, network, positions):
         """the start history, one step scale per group"""
@@ -113,11 +115,11 @@ class Grouped:
 
     def __call__(self, *, gradient, history, pinned, graph):
         updates, raws, scales = [], [], []
-        for g, (a, b, fused) in enumerate(self.parts):
+        for g, (a, b, fused, part) in enumerate(self.parts):
             h = self.History(
                 history.last_gradient[:, a:b], history.last_update[:, a:b], history.log_scale[:, g : g + 1]
             )
-            update, out = fused(gradient=gradient[:, a:b], history=h, pinned=pinned[a:b], graph=None)
+            update, out = fused(gradient=gradient[:, a:b], history=h, pinned=pinned[a:b], graph=part)
             updates.append(update)
             raws.append(out.last_gradient)
             scales.append(out.log_scale)
