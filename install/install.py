@@ -34,6 +34,7 @@ NEDO_IMPORTS = (
     "nedo.nn.network",
     "nedo.solver.solver",
     "nedo.state",
+    "newton_neural.nedo",  # the Newton backend's solver, from the environment
 )
 
 GB = 1024**3

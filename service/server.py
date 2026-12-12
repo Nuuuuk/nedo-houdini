@@ -22,7 +22,7 @@ from nedo_houdini import wire  # noqa: E402
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 11
+SERVICE_VERSION = 12
 DEFAULT_CHECKPOINT = "2026-12-05.pt"  # in upstream's checkpoints folder
 GRAB_SLOTS = 256  # the most points a grab holds
 # NeDO's Warp modules that stay out of deterministic mode
@@ -453,8 +453,14 @@ class Service:
         self.deterministic = on
 
     def open(self, m):
-        self.use_deterministic(bool(m["settings"]["deterministic"]))
-        session = Session(self.nedo, m)
+        if m["settings"].get("backend") == "newton":
+            self.use_deterministic(False)
+            import newton_backend  # on its first session: Newton takes a few seconds to import
+
+            session = newton_backend.Session(m, Canceled)
+        else:
+            self.use_deterministic(bool(m["settings"]["deterministic"]))
+            session = Session(self.nedo, m)
         with self.lock:
             sid = next(self.ids)
             self.sessions[sid] = (m["client"], session)

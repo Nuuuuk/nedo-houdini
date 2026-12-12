@@ -29,6 +29,9 @@ PARMS += ("initialization",)  # a menu, its token goes to the solver
 PARMS += (
     "checkpoint",
 )  # a file name in upstream's checkpoints folder or a path; empty is the service's default
+PARMS += (
+    "backend",
+)  # a menu: nedo is upstream's solver, newton its solver in Newton, which has rigid bodies
 TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "cuda_graph")
 TOGGLES += ("compute_energy", "deterministic")
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
@@ -164,6 +167,32 @@ def pieces(tris, count):
         while (root[root] != root).any():
             root = root[root]  # every point straight to its root
     return root[tris[:, 0]]
+
+
+def rigid_points(geo):
+    """which points a NeDO Rigid marked: an int point attribute nedo_rigid above 0"""
+    a = geo.findPointAttrib("nedo_rigid")
+    if a is None or a.dataType() != hou.attribData.Int or a.size() != 1:
+        return np.zeros(geo.pointCount(), bool)
+    return np.frombuffer(geo.pointIntAttribValuesAsString("nedo_rigid"), np.int32) > 0
+
+
+def rigid_bodies(marked, tris, tets, values):
+    """the triangles left as cloth, and what the service takes of the rigid pieces: each point's body or -1, the
+    bodies' triangles, and per body the mean of each of values, per point, over its points"""
+    marked = marked.copy()
+    marked[tets] = False  # a tetrahedron's points are a solid's
+    on = marked[tris]
+    faces = tris[on.all(1)]
+    piece = np.unique(pieces(faces, len(marked)), return_inverse=True)[1].reshape(-1)
+    body = np.full(len(marked), -1, np.int64)
+    body[faces] = piece[:, None]
+    pts, count = body >= 0, int(piece.max()) + 1 if len(piece) else 0
+    fields = {"rigid": body, "rigid_faces": faces}
+    for name, a in values.items():
+        total = np.bincount(body[pts], a[pts], count)
+        fields[name] = (total / np.maximum(np.bincount(body[pts], minlength=count), 1)).astype(np.float32)
+    return tris[~on.any(1)], fields
 
 
 def attrib(geo, kind, name, size):
@@ -464,7 +493,11 @@ def settings_at(asset, start):
         s[name] = asset.parmTuple(name).evalAtFrame(start) if on else None
         s[name] = s[name][0] if s[name] is not None and len(s[name]) == 1 else s[name]
     s["body_motion"] = None
-    if asset.parm("body_motion").evalAtFrame(start):
+    # in Newton the ground is its own plane, not part of the collider, and bodies take Body Motion's place
+    newton = s["backend"] == "newton"
+    on_ground = newton and asset.parm("useground").evalAtFrame(start)
+    s["ground"] = asset.parm("groundposy").evalAtFrame(start) if on_ground else None
+    if asset.parm("body_motion").evalAtFrame(start) and not newton:
         refresh = asset.parm("refresh_interval").evalAtFrame(start)
         radius = asset.parm("pair_contact_radius").evalAtFrame(start)
         s["body_motion"] = {
@@ -593,6 +626,17 @@ def session(sop, asset, start):
         for name, value in unset.items():
             a = attrib(cloth0, "point", name, 1)
             extra[name] = None if a is None else np.where(a > 0, a, value).astype(np.float32)
+    marked = rigid_points(cloth0)
+    if marked.any():
+        if settings["backend"] != "newton":
+            raise hou.NodeError(
+                "The first input has NeDO Rigid pieces. Set the Solver's Backend to NeDO in Newton to simulate them."
+            )
+        unset = {"rigid_density": 1000.0, "rigid_friction": settings["friction"]}
+        for name, value in unset.items():  # per point; 0 is not set, as for the cloth's
+            a = attrib(cloth0, "point", name, 1)
+            extra[name] = np.full(len(pos0), value, np.float32) if a is None else np.where(a > 0, a, value)
+        extra["nedo_rigid"] = marked
     cons0 = sop.inputs()[3].geometry() if asset.input(1) is not None else None  # also a Time Shift
     cons_ids = None
     if cons0 is not None:
@@ -639,6 +683,11 @@ def session(sop, asset, start):
         tris, tets = np.empty((0, 3), np.int32), tetrahedra(cloth0)
     else:
         tris = triangles(cloth0, "cloth")
+    rigid = {}
+    if marked.any():
+        values = {n: extra.pop(n) for n in ("rigid_density", "rigid_friction")}
+        marked = extra.pop("nedo_rigid")
+        tris, rigid = rigid_bodies(marked, tris, tets, values)
     if solid:
         per_tet = {n: extra.pop(n) for n in ("tet_density", "tet_stiffness_scale", "young_modulus")}
         if mixed:
@@ -678,6 +727,11 @@ def session(sop, asset, start):
             f"{skipped} nedo_stitch primitives are not open lines of 2 or 3 points and were left out."
         )
     warnings += omitted
+    held = int((rigid["rigid"][np.concatenate([pins, att_ids])] >= 0).sum()) if rigid else 0
+    if held:
+        warnings.append(
+            f"{held} pins or attachments are on rigid pieces and were left out: they cannot be held yet."
+        )
     body_faces = np.empty((0, 3), np.int32)
     if collider0 is not None:
         body_faces = triangles(collider0, "collider")
@@ -735,6 +789,7 @@ def session(sop, asset, start):
         msg["velocity"] = extra["v"]
     msg.update({n: a for n, a in extra.items() if a is not None and n != "v"})
     msg.update(penalties)
+    msg.update(rigid)
     reply = c.post("/sessions/open", msg)
     sess = {"session": reply["session"], "quick": quick, "key": key.hexdigest(), "last": 0}
     sess.update(pins=pins, att=soft, glued=glue[1:], warnings=warnings, body_count=len(body0), solve=0.0)
