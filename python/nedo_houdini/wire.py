@@ -1,9 +1,13 @@
-"""Messages between Houdini and the service: a JSON header, then the raw bytes of every array in it."""
+"""Messages between Houdini and the service: a JSON header, then the raw bytes of every array in it. And what
+the two sides agree on: the service imports this file from the same checkout."""
 
 import json
 import struct
 
 import numpy as np
+
+SERVICE_VERSION = 28  # the node takes a service of this version only
+GRAB_SLOTS = 256  # the most points a grab holds: fixed slots, which the service's recorded steps read
 
 
 def encode(obj):

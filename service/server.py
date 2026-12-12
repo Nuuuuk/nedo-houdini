@@ -3,7 +3,6 @@
 import argparse
 import itertools
 import json
-import math
 import os
 import queue
 import sys
@@ -22,9 +21,7 @@ from nedo_houdini import wire  # noqa: E402
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 11
 DEFAULT_CHECKPOINT = "2026-12-05.pt"  # in upstream's checkpoints folder
-GRAB_SLOTS = 256  # the most points a grab holds
 # NeDO's Warp modules that stay out of deterministic mode
 NOT_DETERMINISTIC = (
     "nedo.collision.body",  # only min/max atomics, Warp's deterministic launch fails on its array of structs
@@ -185,13 +182,13 @@ class Session:
             target = nedo["volumes"](rest, ptris, pgroup, len(pk)) * t(m["pressure_scale"])
             pressure = (ptris, pgroup, target, pk)
         # slots a hand can hold points by while the simulation runs; empty ones cost next to nothing
+        slots = wire.GRAB_SLOTS
         self.grab = (
-            pos0.new_zeros(GRAB_SLOTS, dtype=torch.long),
-            pos0.new_zeros((GRAB_SLOTS, 3)),
-            pos0.new_zeros(GRAB_SLOTS),
+            pos0.new_zeros(slots, dtype=torch.long),
+            pos0.new_zeros((slots, 3)),
+            pos0.new_zeros(slots),
         )
-        # Wind Drag, per second: the part of its way to the wind's velocity a point's velocity goes in a step
-        pull = 1.0 - math.exp(-s.get("wind_drag", 0.0) * physics.dt)
+        pull = nedo["wind_pull"](s.get("wind_drag", 0.0), physics.dt)
         self.wind = pos0.new_zeros((1, 3))  # this frame's wind, written in place as the slots are
         wind = (self.model.vertex_mass.contiguous(), self.wind, physics.dt, pull) if pull else None
         # inside the stitches, which the solver looks for
@@ -276,6 +273,10 @@ class Session:
     def positions(self, k):
         pos = self.frames[k]["pos"]
         return (pos if self.inv_perm is None else pos[self.inv_perm]).cpu().numpy()
+
+    def velocities(self, k):
+        vel = self.frames[k]["vel"]
+        return (vel if self.inv_perm is None else vel[self.inv_perm]).cpu().numpy()
 
     def advance(self, m):
         """frame k from frame k-1 and the inputs at k, or the stored frame k when no inputs come along. With "from"
@@ -406,6 +407,7 @@ class Service:
             "ExtraEnergy": extra.ExtraEnergy,
             "mixed": mixed,
             "volumes": extra.volumes,
+            "wind_pull": extra.wind_pull,
             "JointBody": JointBody,
             "JointBodyConfig": JointBodyConfig,
             "Solver": Solver,
@@ -453,8 +455,14 @@ class Service:
         self.deterministic = on
 
     def open(self, m):
-        self.use_deterministic(bool(m["settings"]["deterministic"]))
-        session = Session(self.nedo, m)
+        if m["settings"].get("backend") == "newton":
+            self.use_deterministic(False)
+            import newton_backend  # on its first session: Newton takes a few seconds to import
+
+            session = newton_backend.Session(m, Canceled)
+        else:
+            self.use_deterministic(bool(m["settings"]["deterministic"]))
+            session = Session(self.nedo, m)
         with self.lock:
             sid = next(self.ids)
             self.sessions[sid] = (m["client"], session)
@@ -476,12 +484,15 @@ class Service:
         k = int(m["frame"])
         reply = {
             "positions": session.positions(k),
+            "velocities": session.velocities(k),  # float32, as the positions
             "stepped": stepped,
             "solve": solve,
             **session.frames[k]["info"],
         }
         if session.joint_config is not None:
             reply["body"] = session.frames[k]["solved"].numpy()
+        if getattr(session, "body_count", 0):  # rigid pieces, which turn: per piece, radians per second
+            reply["spins"] = session.spins(k)
         return reply
 
     def request_advance(self, m):
@@ -544,7 +555,7 @@ class Service:
     def health(self):
         return {
             "service": SERVICE_NAME,
-            "version": SERVICE_VERSION,
+            "version": wire.SERVICE_VERSION,
             "status": self.status,
             "error": self.error,
             "pid": os.getpid(),
