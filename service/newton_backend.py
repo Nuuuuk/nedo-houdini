@@ -15,7 +15,7 @@ import newton
 import numpy as np
 import warp as wp
 from newton_neural.nedo import SolverNeDO
-from nedo_houdini.wire import GRAB_SLOTS
+from nedo_houdini.wire import GRAB_SLOTS, JOINT_TYPES
 
 import extra
 
@@ -31,21 +31,18 @@ TRI_KE, TRI_KA, EDGE_KE = 10.0, 20.0, 1.0e-3
 # a held body's spring, Newton's Picking defaults: stiffness [1/s^2], damping [1/s], the most acceleration [g]
 PICK_STIFFNESS, PICK_DAMPING, PICK_MAX_ACCELERATION = 500.0, 45.0, 5.0
 # Newton's warnings the node shows in plain words, by what they say, {} the first number in it; the others as
-# they are
+# they are, but those it does not show at all. Two joints on one pair of pieces, or from one piece to the world,
+# are a door on two hinges: the solver adds them up, measured to hold
 PLAIN = {
     "Inertia validation corrected": "Newton corrected the mass or inertia of {} rigid pieces it found "
     "invalid, as it does for an open, a very small or a thin one.",
-    "another joint already connects these bodies": "Two joints connect the same two pieces: each patch of "
-    "Group points is one joint, and each of the two has one joined to the other. Put Group on one side of "
-    "where they meet only; a piece wholly in Group is one patch, so for a chain put it on the points at one "
-    "end of each link.",
 }
+QUIET = ("another joint already connects these bodies",)
 # float32 keeps 24 bits: a coordinate is off by up to 2^-24 of its size, and each of Houdini's transforms (a
 # matrix product and a translation) adds a few such steps. Our own constant: 1e-5, some 80 of them, takes
 # several transforms with room and is a micrometre on a piece 10 cm from the origin. A point within that part
 # of the largest coordinate of a point or a line is on it
 ON = 1e-5
-JOINTS = ("ball", "hinge", "slider", "weld", "distance")  # a Joint row's joint_type
 
 
 @wp.kernel
@@ -238,6 +235,7 @@ def noted(lines):
             f"Newton: {t}",
         )
         for t in (str(w.message).splitlines()[0] for w in caught if issubclass(w.category, UserWarning))
+        if not any(q in t for q in QUIET)
     )
     for t, n in found.items():
         lines.append(t + (f" ({n} times)" if n > 1 else ""))
@@ -302,10 +300,10 @@ class Session:
                 f"{len(self.held_rows)} soft pins or attachments are on rigid pieces: there they hold hard, as "
                 "pins, and their Stiffness is not used. Joint Stiffness holds them."
             )
-        world = {child for _, child, parent, _ in joined if parent < 0}
+        world = {child for _, child, parent in joined if parent < 0}
         self.body_count = self.add_pieces(builder, m, set(self.rigid[held].tolist()) | world, radius)
         self.anchors, anchor_ids = self.add_anchors(builder, held, balls0)
-        drives = self.add_joints(builder, m, joined, at)
+        drives = self.add_joints(builder, m, joined)
         lengths, astray = self.add_rows(builder, m, stray)
         astray += int(stray[pins].sum()) + int(stray[att_ids].sum())
         if astray:
@@ -334,7 +332,9 @@ class Session:
         self.drives = drives
         if drives:
             self.target_q = self.control.joint_target_q.numpy()
-            self.drive_q = model.joint_target_q_start.numpy()[[j for _, j in drives]]
+            self.drive_q = model.joint_target_q_start.numpy()[[j for _, j, _ in drives]]
+            self.drive_from = np.array([s for _, _, s in drives], np.float32)
+        self.enabled = model.joint_enabled.numpy() if model.joint_count else None
         # the bodies a hand holds: whether, by which point in the body's frame, and towards where
         self.drag = tuple(wp.zeros(model.body_count, dtype=t) for t in (wp.int32, wp.vec3, wp.vec3))
         # the points a hand holds: slots written in place, which the recorded step reads
@@ -534,7 +534,7 @@ class Session:
         if between:
             self.notes.append(
                 f"{between} Stitch, Glue or Struts rows between two rigid pieces were left out. "
-                "Join rigid pieces with a NeDO Constraints Joint."
+                "Join rigid pieces with NeDO Joint."
             )
         if same:
             self.notes.append(
@@ -648,81 +648,90 @@ class Session:
         self.state.assign(self.other)  # back into the arrays the recording reads
 
     def joint_rows(self, m):
-        """the Joint rows that can be made, as (row, child, parent, pivot): the piece all the row's points are
-        on, the piece of its target point or the world (-1), the mean of its points. The others are left out,
-        with a warning"""
+        """the Joint rows that can be made, as (row, child, parent): the piece of the row's first point, Piece
+        A, and that of its second, Piece B, or the world (-1) where it has none. The others are left out, with
+        a warning"""
         rigid = self.rigid
-        counts = np.asarray(m.get("joint_counts", ()), np.int64)
-        pts = np.split(np.asarray(m.get("joint_points", ()), np.int64), np.cumsum(counts)[:-1])
-        target = np.asarray(m.get("joint_target", ()), np.int64)
-        joined, loose, alone = [], 0, 0
-        for row, (own, to) in enumerate(zip(pts, target.tolist())):
-            child = np.unique(rigid[own]) if len(own) else np.array([-1])
-            parent = rigid[to] if to >= 0 else -1
-            if len(child) != 1 or child[0] < 0:
+        a = np.asarray(m.get("joint_points", ()), np.int64)
+        b = np.asarray(m.get("joint_target", ()), np.int64)
+        kind = np.asarray(m.get("joint_type", ()), np.int64)
+        axis = np.asarray(m.get("joint_axis", ()), np.float64).reshape(-1, 3)
+        joined, loose, same, flat = [], 0, 0, 0
+        for row, (p, q) in enumerate(zip(a.tolist(), b.tolist())):
+            child, parent = int(rigid[p]), int(rigid[q]) if q >= 0 else -1
+            if child < 0 or (q >= 0 and parent < 0):
                 loose += 1
-            elif to >= 0 and (parent < 0 or parent == child[0]):
-                alone += 1
+            elif child == parent:
+                same += 1
+            elif JOINT_TYPES[kind[row]] in ("hinge", "slider") and np.linalg.norm(axis[row]) < 1e-9:
+                flat += 1
             else:
-                joined.append((row, int(child[0]), int(parent), self.pos0[own].astype(np.float64).mean(0)))
+                joined.append((row, child, parent))
         if loose:
+            self.notes.append(f"{loose} Joint rows have a point not on a rigid piece and were left out.")
+        if same:
             self.notes.append(
-                f"{loose} Joint rows are not on the points of one rigid piece and were left out."
+                f"{same} Joint rows have Piece A and Piece B on one rigid piece and were left out. Pieces of "
+                "one name are one piece wherever they lie, also from two merged streams."
             )
-        if alone:
-            self.notes.append(
-                f"{alone} Joint rows have a target point not on another rigid piece and were left out."
-            )
+        if flat:
+            self.notes.append(f"{flat} Hinge or Slider Joint rows have no axis and were left out.")
         return joined
 
-    def add_joints(self, builder, m, joined, at):
-        """a joint per Joint row, the parent the target's piece or the world, the child the row's piece, the
-        frames at its pivot: the two coincide at the start. A distance holds the pivot and its anchor on the
-        target's piece at the length they start at, or between the limits. A joint to the world is an
-        articulation of its own, as add_body's free joint is, so that joints between pieces may have its piece
-        as a child. The driven rows, as (their place among the frame's targets, their joint)"""
+    def add_joints(self, builder, m, joined):
+        """a joint per Joint row, the parent Piece B or the world, the child Piece A. The bodies' frames are
+        the world's at the start, so a joint's frames are its anchor in both: Ball, Hinge and Slider at the
+        row's anchor, a Weld at the child's center of mass, a Distance from the anchor on A to anchor2 on B or
+        in the world, as long as they are apart at the start or between the limits. The start pose is Newton's
+        0 and the row's start value its angle or position from the user's zero, so limits and drive targets
+        less the start value. A joint to the world keeps the ground and the collider: it filters nothing,
+        whatever Collide is. It is an articulation of its own, as add_body's free joint is, so that joints
+        between pieces may have its piece as a child. The driven rows, as (their place among the frame's
+        targets, their joint, their start value)"""
         kind = np.asarray(m.get("joint_type", ()), np.int64)
         axis = np.asarray(m.get("joint_axis", ()), np.float64).reshape(-1, 3)
         limited, limits = np.asarray(m.get("joint_limit", ()), bool), np.asarray(m.get("joint_limits", ()))
         driven, gains = np.asarray(m.get("joint_drive", ()), bool), np.asarray(m.get("joint_gains", ()))
         collide = np.asarray(m.get("joint_collide", ()), bool)
+        enabled = np.asarray(m.get("joint_enabled", np.ones(len(kind))), bool)
+        start = np.asarray(m.get("joint_start", np.zeros(len(kind))), np.float64)
         anchor = np.asarray(m.get("joint_anchor", ()), np.float64).reshape(-1, 3)
+        anchor2 = np.asarray(m.get("joint_anchor2", np.zeros((len(kind), 3))), np.float64).reshape(-1, 3)
+        stop = float(m["settings"]["joint_stiffness"])  # a limit's stop, as hard as the joint itself
         slot = np.cumsum(driven) - 1  # a driven row's place among the frame's targets
-        drives, unused, flat = [], 0, 0
-        for row, child, parent, pivot in joined:
-            name = JOINTS[kind[row]]
-            ends = {"parent_xform": at(pivot), "child_xform": at(pivot)}
-            if parent >= 0:  # against the world it would filter the ground and the collider
-                ends["collision_filter_parent"] = not collide[row]
+        drives, made, unused = [], [], 0
+        for row, child, parent in joined:
+            name = JOINT_TYPES[kind[row]]
+            ends = {"parent_xform": at(anchor[row]), "child_xform": at(anchor[row])}
+            ends.update(collision_filter_parent=parent >= 0 and not collide[row], enabled=bool(enabled[row]))
             extra, moves = {}, name in ("hinge", "slider")
             if limited[row] and moves:
-                extra.update(limit_lower=float(limits[row, 0]), limit_upper=float(limits[row, 1]))
+                lo, hi = limits[row] - start[row]
+                extra.update(limit_lower=float(lo), limit_upper=float(hi), limit_ke=stop)
             if driven[row] and moves:
                 extra.update(target_ke=float(gains[row, 0]), target_kd=float(gains[row, 1]))
             unused += bool(limited[row] and name in ("ball", "weld")) + bool(driven[row] and not moves)
             if moves:
-                length = np.linalg.norm(axis[row])
-                if length < 1e-9:
-                    flat += 1
-                    continue
                 add = builder.add_joint_revolute if name == "hinge" else builder.add_joint_prismatic
-                j = add(parent, child, axis=wp.vec3(*(axis[row] / length).tolist()), **ends, **extra)
+                unit = axis[row] / np.linalg.norm(axis[row])
+                j = add(parent, child, axis=wp.vec3(*unit.tolist()), **ends, **extra)
                 if driven[row]:
-                    drives.append((int(slot[row]), j))
+                    drives.append((int(slot[row]), j, float(start[row])))
             elif name == "ball":
                 j = builder.add_joint_ball(parent, child, **ends)
             elif name == "weld":
+                center = np.array([*builder.body_com[child]], np.float64)
+                ends.update(parent_xform=at(center), child_xform=at(center))
                 j = builder.add_joint_fixed(parent, child, **ends)
             else:
-                far = anchor[row] if parent >= 0 else pivot
-                d = float(np.linalg.norm(pivot - far))
+                d = float(np.linalg.norm(anchor[row] - anchor2[row]))
                 lo, hi = (float(limits[row, 0]), float(limits[row, 1])) if limited[row] else (d, d)
-                ends["parent_xform"] = at(far)
+                ends["parent_xform"] = at(anchor2[row])
                 j = builder.add_joint_distance(parent, child, **ends, min_distance=lo, max_distance=hi)
+            made.append((row, j))
             if parent < 0:
                 builder.add_articulation([j])
-        if flat:
-            self.notes.append(f"{flat} Hinge or Slider Joint rows have no axis and were left out.")
+        self.joint_of = np.array(made, np.int64).reshape(-1, 2)  # each made row's joint, to enable it
         if unused:  # only rows a wrangle set get here: the node sets neither on them
             self.notes.append(
                 f"{unused} limits or drives were not used: a Ball or a Weld joint takes neither, a Distance "
@@ -956,8 +965,13 @@ class Session:
         self.hold(m)
         if self.drives and "joint_targets" in m:
             given = np.asarray(m["joint_targets"], np.float32)
-            self.target_q[self.drive_q] = given[[i for i, _ in self.drives]]
+            self.target_q[self.drive_q] = given[[i for i, _, _ in self.drives]] - self.drive_from
             self.control.joint_target_q.assign(self.target_q)
+        if len(self.joint_of) and "joint_enabled" in m:  # read live by the recorded step
+            on = np.asarray(m["joint_enabled"], bool)[self.joint_of[:, 0]]
+            if (on != self.enabled[self.joint_of[:, 1]]).any():
+                self.enabled[self.joint_of[:, 1]] = on
+                self.model.joint_enabled.assign(self.enabled)
         if self.solver.extra is not None:
             self.wind.assign(np.asarray(m.get("wind", (0.0, 0.0, 0.0)), np.float32).reshape(1, 3))
         self.most.zero_()

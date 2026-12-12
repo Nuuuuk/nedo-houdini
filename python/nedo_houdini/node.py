@@ -9,6 +9,7 @@ import numpy as np
 import hou
 
 from . import client
+from .wire import JOINT_ROW, JOINT_TYPES
 
 # the solver's parameters, named as upstream; read at the start frame and fixed for the run
 PARMS = (
@@ -47,8 +48,6 @@ NEWTON_OFF += ("use_vt_buffer_size", "vt_buffer_size", "use_ee_buffer_size", "ee
 NEWTON_OFF += ("use_grid_row_reserve", "grid_row_reserve", "use_graph_pair_reserve", "graph_pair_reserve")
 NEWTON_OFF += ("body_motion", "use_refresh_interval", "refresh_interval", "self_contact")
 NEWTON_OFF += ("pair_contact_stiffness", "use_pair_contact_radius", "pair_contact_radius")
-# a nedo_joint's joint_type, in the service's order
-JOINT_TYPES = ("ball", "hinge", "slider", "weld", "distance")
 SESSIONS = {}  # asset node sessionId() -> its session on the service
 GRABS = {}  # asset node sessionId() -> the points the NeDO Brush holds: ids, targets, stiffness
 _service = []
@@ -519,60 +518,55 @@ def attached(geo, pos, taken, frame):
     return pts, k, sources, (body, tri, w, offsets), left_out("nedo_attach", counts)
 
 
-# a nedo_joint row's attributes, each with what a row without it takes
-JOINT_ATTRIBS = {"joint_type": "", "joint_target": -1, "axis": (0.0, 0.0, 1.0), "limit": 0}
-JOINT_ATTRIBS.update(limit_lower=0.0, limit_upper=0.0, drive=0, drive_stiffness=0.0, drive_damping=0.0)
-JOINT_ATTRIBS.update(collide=0, joint_anchor=None)  # without an anchor a Distance ends on its target point
+# a nedo_joint row's first point is on Piece A, its second, if it has one, on Piece B; without one B is the
+# world. Its attributes are read at the start frame, the keyed ones every frame too
+JOINT_KEYED = ("drive_target", "enabled")
+JOINT_ATTRIBS = {n: v for n, v in JOINT_ROW.items() if n not in ("name", "drive_target")}
 
 
 def joints(geo, pos):
-    """nedo_joint rows as the service takes them: their points, the target point (-1 is the world), the type,
-    axis, limits, drive, collide and a Distance's anchor, a Hinge's angles in radians; the driven rows'
-    primitive numbers and what turns their drive_target into the service's units, read every frame; and a
-    warning for those left out"""
-    prims = [p for p in typed(geo, "nedo_joint") if p.numVertices()]
+    """nedo_joint rows as the service takes them: a point of Piece A, one of Piece B (-1 is the world), the
+    type and the rest, a Hinge's angles in radians; what is read every frame: the rows' primitive numbers,
+    which of them are driven and what turns their drive_target into the service's units; and a warning for
+    those left out"""
+    prims = typed(geo, "nedo_joint")
     found = {}
     for name, default in JOINT_ATTRIBS.items():
         a = geo.findPrimAttrib(name)
         found[name] = [default if a is None else p.attribValue(a) for p in prims]
     known = [t in JOINT_TYPES for t in found["joint_type"]]
-    alone = [t == "distance" and to < 0 for t, to in zip(found["joint_type"], found["joint_target"])]
-    keep = [i for i in range(len(prims)) if known[i] and not alone[i]]
+    ends = [p.numVertices() in (1, 2) for p in prims]
+    keep = [i for i in range(len(prims)) if known[i] and ends[i]]
     rows = [[v.point().number() for v in prims[i].vertices()] for i in keep]
-    flat = np.array([q for row in rows for q in row], np.int64)
-    if len(keep) and max(flat.max(), max(found["joint_target"][i] for i in keep)) >= len(pos):
+    if rows and max(max(row) for row in rows) >= len(pos):
         raise hou.NodeError("The nedo_joint primitives use point numbers the first input does not have.")
-    for i in keep:
-        if found["joint_anchor"][i] is None:
-            found["joint_anchor"][i] = pos[found["joint_target"][i]]
     pick = {name: np.array([values[i] for i in keep]) for name, values in found.items()}
     kind = np.array([JOINT_TYPES.index(t) for t in pick["joint_type"]], np.int32)
     unit = np.where(kind == JOINT_TYPES.index("hinge"), np.pi / 180.0, 1.0)  # degrees on the node
     drive = pick["drive"].astype(np.int32).reshape(-1)
-    limits = np.stack([pick["limit_lower"], pick["limit_upper"]], -1).reshape(-1, 2) * unit[:, None]
+    limits = np.stack([pick["limit_lower"], pick["limit_upper"]], -1).reshape(-1, 2)
+    limits = np.where(kind[:, None] == JOINT_TYPES.index("distance"), limits, limits * unit[:, None])
     fields = {
         "joint_type": kind,
-        "joint_points": flat,
-        "joint_counts": np.array([len(row) for row in rows], np.int64),
-        "joint_target": pick["joint_target"].astype(np.int64).reshape(-1),
+        "joint_points": np.array([row[0] for row in rows], np.int64),
+        "joint_target": np.array([row[1] if len(row) > 1 else -1 for row in rows], np.int64),
+        "joint_anchor": pick["anchor"].astype(np.float32).reshape(-1, 3),
+        "joint_anchor2": pick["anchor2"].astype(np.float32).reshape(-1, 3),
         "joint_axis": pick["axis"].astype(np.float32).reshape(-1, 3),
         "joint_limit": pick["limit"].astype(np.int32).reshape(-1),
-        "joint_limits": limits,
+        "joint_limits": limits.astype(np.float32),
+        "joint_start": (pick["start"].reshape(-1) * unit).astype(np.float32),
         "joint_drive": drive,
         "joint_gains": np.stack([pick["drive_stiffness"], pick["drive_damping"]], -1).reshape(-1, 2),
         "joint_collide": pick["collide"].astype(np.int32).reshape(-1),
-        "joint_anchor": pick["joint_anchor"].astype(np.float32).reshape(-1, 3),
+        "joint_enabled": pick["enabled"].astype(np.int32).reshape(-1),
     }
-    for name in ("joint_limits", "joint_gains"):
-        fields[name] = fields[name].astype(np.float32)
-    driven = (np.array([prims[i].number() for i, on in zip(keep, drive) if on], np.int64), unit[drive > 0])
-    why = "have no joint_type of ball, hinge, slider, weld or distance"
-    warnings = left_out("nedo_joint", {why: known.count(False)})
-    if sum(alone):
-        warnings.append(
-            f"{sum(alone)} Distance joints have no target piece and were left out: they need one."
-        )
-    return fields, driven, warnings
+    fields["joint_gains"] = fields["joint_gains"].astype(np.float32)
+    keyed = (np.array([prims[i].number() for i in keep], np.int64), drive > 0, unit[drive > 0])
+    why = f"have no joint_type of {', '.join(JOINT_TYPES[:-1])} or {JOINT_TYPES[-1]}"
+    counts = {why: known.count(False)}
+    counts["do not have 1 or 2 points"] = sum(k and not e for k, e in zip(known, ends))
+    return fields, keyed, left_out("nedo_joint", counts)
 
 
 def constraints(geo, tris, rest, tets):
@@ -643,7 +637,7 @@ def cook(sop):
     try:
         for attempt in (0, 1):
             sess = session(sop, asset, start)
-            if collider_changed(sop, sess, frame - start, start):
+            if inputs_changed(sop, asset, sess, frame - start, start):
                 close(asset)
                 sess = session(sop, asset, start)
             k = frame - start
@@ -767,17 +761,16 @@ def digest(a):
     return hashlib.blake2b(a.tobytes(), digest_size=16).digest()
 
 
-def collider_changed(sop, sess, k, start):
-    """frame k is simulated, and the collider or an attach target there is no longer what it was simulated with"""
-    if k > sess["last"] or not (sess["body_count"] or sess["sources"]):
+def inputs_changed(sop, asset, sess, k, start):
+    """frame k is simulated, and what is sent with it (the collider, pin and attach targets, joint drives and
+    switches, wind, keyframed stiffness) is no longer what it was simulated with"""
+    if k > sess["last"] or k not in sess["sent"]:
         return False
-    body = np.empty((0, 3), np.float32)
-    if sess["body_count"]:
-        collider = sop.inputGeometryAtFrame(start + k, 1)
-        if collider is None:
-            return True
-        body = points(collider)
-    return digest(np.concatenate([body, bodies(sess["sources"], start + k)])) != sess["sent"][k]
+    return sent(frame_inputs(sop, asset, sess, k, start)) != sess["sent"][k]
+
+
+def sent(msg):
+    return hashlib.blake2b(b"".join(n.encode() + np.asarray(v).tobytes() for n, v in msg.items())).digest()
 
 
 def session(sop, asset, start):
@@ -887,7 +880,7 @@ def session(sop, asset, start):
     penalties, omitted = constraints(cons0, tris, rest, tets)
     pins, soft, soft_k, more = pinned(cons0, len(pos0))
     glued_pts, glued_k, sources, glue, also = attached(cons0, pos0, soft, start)
-    joined, driven, other = joints(cons0, pos0) if wired else ({}, (np.empty(0, np.int64), np.empty(0)), [])
+    joined, keyed, other = joints(cons0, pos0) if wired else ({}, (np.empty(0, np.int64),), [])
     omitted += more + also + other
     # attachments: the soft pins follow the cloth input, then the nedo_attach ones
     att_ids = np.concatenate([soft, glued_pts]).astype(np.int64)
@@ -924,7 +917,7 @@ def session(sop, asset, start):
     if sess is not None and sess["key"] == key.hexdigest():
         sess["quick"], sess["targets"] = quick, digest(glue[0])
         sess["warnings"] = warnings  # what is left out adds nothing to the key, so they may be new
-        sess["driven"] = driven  # nor do the driven rows' primitive numbers
+        sess["keyed"] = keyed  # nor do the rows' primitive numbers
         return sess
     if settings.get("body_motion") is not None and not len(body0):
         raise hou.NodeError("Body Motion needs a collider.")
@@ -964,10 +957,10 @@ def session(sop, asset, start):
     reply = c.post("/sessions/open", msg)
     sess = {"session": reply["session"], "quick": quick, "key": key.hexdigest(), "last": 0}
     sess.update(pins=pins, att=soft, glued=glue[1:], warnings=warnings, body_count=len(body0), solve=0.0)
-    sess.update(sources=sources, targets=digest(glue[0]), driven=driven, rigid=rigid.get("rigid"))
+    sess.update(sources=sources, targets=digest(glue[0]), keyed=keyed, rigid=rigid.get("rigid"))
     sess.update(backend=settings["backend"], body_motion=settings.get("body_motion") is not None)
     sess["particles"] = bool(len(tris) or len(tets))  # cloth or solids, which the wind moves
-    sess["sent"] = {}  # frame -> digest of the collider and the attach targets it was simulated with
+    sess["sent"] = {}  # frame -> digest of what was sent with it besides the session: see frame_inputs
     SESSIONS[asset.sessionId()] = sess
     return sess
 
@@ -993,53 +986,66 @@ def advance(sop, asset, sess, k, start, hand=True):
     return reply
 
 
+def frame_inputs(sop, asset, sess, j, start):
+    """what is sent with frame j besides the session: the collider, the pins' and attachments' targets, the
+    joints' drive targets and switches, the wind, the stiffnesses NeDO takes each frame. All may be keyframed"""
+    msg = {"body": np.empty((0, 3), np.float32)}
+    if sess["body_count"]:
+        collider = sop.inputGeometryAtFrame(start + j, 1)
+        if collider is None or collider.pointCount() != sess["body_count"]:
+            raise hou.NodeError(
+                f"The collider's point count changes at frame {start + j}. It has to stay the same over time."
+            )
+        msg["body"] = points(collider)
+    body = bodies(sess["sources"], start + j)
+    if len(sess["pins"]) or len(sess["att"]) or len(sess["glued"][0]):
+        cloth = points(sop.inputGeometryAtFrame(start + j, 0))
+        # the soft pins' targets from the cloth input, the nedo_attach ones on theirs
+        on = targets(body, *sess["glued"])
+        msg["pins"], msg["attachments"] = (
+            cloth[sess["pins"]],
+            np.concatenate([cloth[sess["att"]], on]),
+        )
+    if len(sess["keyed"][0]):  # the drives' targets and whether a joint is on: may be keyframed
+        prims, driven, unit = sess["keyed"]
+        cons = sop.inputs()[3].inputs()[0].geometryAtFrame(start + j)
+        if cons.primCount() <= prims.max():
+            raise hou.NodeError(f"The constraints change their primitives at frame {start + j}.")
+        values = {}
+        for name, default in zip(JOINT_KEYED, (0.0, 1)):
+            a, found = cons.findPrimAttrib(name), None
+            if a is not None and a.dataType() == hou.attribData.Float:
+                found = cons.primFloatAttribValues(name)
+            elif a is not None and a.dataType() == hou.attribData.Int:
+                found = cons.primIntAttribValues(name)
+            values[name] = np.full(cons.primCount(), default) if found is None else np.array(found)
+        msg["joint_targets"] = (values["drive_target"][prims[driven]] * unit).astype(np.float32)
+        msg["joint_enabled"] = values["enabled"][prims].astype(np.int32)
+    msg["wind"] = np.float32(wind_at(asset, start + j))
+    # the contact stiffnesses: NeDO takes them each frame, NeDO in Newton at the start only
+    for name in ("body", "cloth") if sess["backend"] == "nedo" else ():
+        parm = asset.parm(name + "_contact_stiffness")
+        value = parm.evalAtFrame(start + j)
+        if value != parm.evalAtFrame(start):
+            msg[name + "_stiffness"] = value
+    return msg
+
+
 def simulate(sop, asset, sess, k, start, stay=False):
     c, first = service(), sess["last"] + 1
-    # the contact stiffnesses may be keyframed: NeDO takes them each frame, NeDO in Newton at the start only
-    keyed = ("body", "cloth") if sess["backend"] == "nedo" else ()
-    stiffness = {n: asset.parm(n + "_contact_stiffness") for n in keyed}
     with hou.InterruptableOperation(
         "NeDO", long_operation_name="Simulating NeDO cloth", open_interrupt_dialog=True
     ) as op:
         for j in range(first, k + 1):
             progress = (j - first) / (k - first + 1), f"Simulating frame {start + j} of {start + k}"
             op.updateLongProgress(*progress)
-            msg = {"session": sess["session"], "frame": j, "body": np.empty((0, 3), np.float32)}
-            if sess["body_count"]:
-                collider = sop.inputGeometryAtFrame(start + j, 1)
-                if collider is None or collider.pointCount() != sess["body_count"]:
-                    raise hou.NodeError(
-                        f"The collider's point count changes at frame {start + j}. It has to stay the same over time."
-                    )
-                msg["body"] = points(collider)
-            body = bodies(sess["sources"], start + j)
-            sess["sent"][j] = digest(np.concatenate([msg["body"], body]))
-            if len(sess["pins"]) or len(sess["att"]) or len(sess["glued"][0]):
-                cloth = points(sop.inputGeometryAtFrame(start + j, 0))
-                # the soft pins' targets from the cloth input, the nedo_attach ones on theirs
-                on = targets(body, *sess["glued"])
-                msg["pins"], msg["attachments"] = (
-                    cloth[sess["pins"]],
-                    np.concatenate([cloth[sess["att"]], on]),
-                )
-            if len(sess["driven"][0]):  # the drives' targets, which may be keyframed
-                prims, unit = sess["driven"]
-                cons = sop.inputs()[3].inputs()[0].geometryAtFrame(start + j)
-                values = np.zeros(cons.primCount(), np.float32)
-                if cons.findPrimAttrib("drive_target") is not None:
-                    values = np.array(cons.primFloatAttribValues("drive_target"), np.float32)
-                if len(values) <= prims.max():
-                    raise hou.NodeError(f"The constraints change their primitives at frame {start + j}.")
-                msg["joint_targets"] = (values[prims] * unit).astype(np.float32)
+            msg = frame_inputs(sop, asset, sess, j, start)
+            sess["sent"][j] = sent(msg)
+            msg.update(session=sess["session"], frame=j)
             if asset.sessionId() in GRABS:
                 msg["grab"] = GRABS[asset.sessionId()]
             if stay:
                 msg["from"] = j
-            msg["wind"] = np.float32(wind_at(asset, start + j))  # may be keyframed too
-            for name, parm in stiffness.items():
-                value = parm.evalAtFrame(start + j)
-                if value != parm.evalAtFrame(start):
-                    msg[name + "_stiffness"] = value
             reply = post_frame(c, op, msg, progress)
             sess["last"] = j
             sess["solve"] += reply["solve"]
