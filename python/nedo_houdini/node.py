@@ -25,13 +25,13 @@ PARMS += (
 )
 PARMS += ("cloth_contact_radius", "cloth_contact_stiffness", "dat_gamma", "query_radius", "filter_rings")
 PARMS += ("rest_exclusion_radius", "iterations", "edge_eps")
+PARMS += ("joint_stiffness",)  # NeDO in Newton's rigid_joint_linear_ke and rigid_joint_angular_ke
+PARMS += ("joint_damping",)  # and its rigid_joint_linear_kd and rigid_joint_angular_kd
 PARMS += ("initialization",)  # a menu, its token goes to the solver
 PARMS += (
     "checkpoint",
 )  # a file name in upstream's checkpoints folder or a path; empty is the service's default
-PARMS += (
-    "backend",
-)  # a menu: nedo is upstream's solver, newton its solver in Newton, which has rigid bodies
+PARMS += ("backend",)  # a menu: nedo is upstream's solver, newton its solver in Newton, auto one of the two
 TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "cuda_graph")
 TOGGLES += ("compute_energy", "deterministic")
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
@@ -39,6 +39,16 @@ OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_rese
 # are upstream's own values, for what came without: the attributes are read against them
 MATERIAL = {"density": 0.2, "tet_density": 1000.0, "young_modulus": 1.0e5}
 KINDS = ("nedo_pin", "nedo_attach", "nedo_stitch", "nedo_distance", "nedo_pressure")  # all the Solver reads
+KINDS += ("nedo_joint",)
+# the Solver's parameters NeDO in Newton does not have: grayed out with it, and not sent to it
+NEWTON_OFF = ("cloth_contact_stiffness", "use_cloth_friction", "cloth_friction", "damping_rate", "checkpoint")
+NEWTON_OFF += ("prescribe_pins", "cuda_graph", "deterministic", "compute_energy", "dat", "reuse_contacts")
+NEWTON_OFF += ("use_vt_buffer_size", "vt_buffer_size", "use_ee_buffer_size", "ee_buffer_size")
+NEWTON_OFF += ("use_grid_row_reserve", "grid_row_reserve", "use_graph_pair_reserve", "graph_pair_reserve")
+NEWTON_OFF += ("body_motion", "use_refresh_interval", "refresh_interval", "self_contact")
+NEWTON_OFF += ("pair_contact_stiffness", "use_pair_contact_radius", "pair_contact_radius")
+# a nedo_joint's joint_type, in the service's order
+JOINT_TYPES = ("ball", "hinge", "slider", "weld", "distance")
 SESSIONS = {}  # asset node sessionId() -> its session on the service
 GRABS = {}  # asset node sessionId() -> the points the NeDO Brush holds: ids, targets, stiffness
 _service = []
@@ -177,14 +187,47 @@ def rigid_points(geo):
     return np.frombuffer(geo.pointIntAttribValuesAsString("nedo_rigid"), np.int32) > 0
 
 
-def rigid_bodies(marked, tris, tets, values):
-    """the triangles left as cloth, and what the service takes of the rigid pieces: each point's body or -1, the
-    bodies' triangles, and per body the mean of each of values, per point, over its points"""
+def backend(asset, cloth0):
+    """the solver the Backend menu picks: Automatic is NeDO in Newton for rigid pieces in cloth0, else NeDO"""
+    chosen = asset.evalParm("backend")
+    if chosen == "auto":
+        return "newton" if rigid_points(cloth0).any() else "nedo"
+    return chosen
+
+
+def show_backend(asset, used):
+    """the solver used, written into the hidden parameter the grayed out ones look at with Backend on
+    Automatic: they follow the last cook"""
+    parm = asset.parm("solver_used")
+    if parm.evalAsString() != used:
+        parm.set(used)
+
+
+def piece_names(geo):
+    """NeDO Rigid's nedo_piece per point, empty where pieces are by connectivity; None without it"""
+    a = geo.findPointAttrib("nedo_piece")
+    if a is None or a.dataType() != hou.attribData.String or a.size() != 1:
+        return None
+    return np.array(geo.pointStringAttribValues("nedo_piece"))
+
+
+def rigid_bodies(marked, tris, tets, values, names=None):
+    """the triangles left as cloth, what the service takes of the rigid pieces: each point's body or -1, the
+    bodies' triangles, and per body the mean of each of values, per point, over its points; and a warning
+    for faces left out and for pieces that are not closed"""
     marked = marked.copy()
     marked[tets] = False  # a tetrahedron's points are a solid's
     on = marked[tris]
     faces = tris[on.all(1)]
-    piece = np.unique(pieces(faces, len(marked)), return_inverse=True)[1].reshape(-1)
+    # a piece is the points of one name, wherever they are, else the points connected by faces
+    piece = np.full(len(marked), -1, np.int64)
+    piece[faces] = pieces(faces, len(marked))[:, None]
+    if names is not None:
+        named = (piece >= 0) & (names != "")
+        piece[named] = len(marked) + np.unique(names[named], return_inverse=True)[1].reshape(-1)
+    across = (piece[faces] != piece[faces[:, :1]]).any(1)  # on the points of two names
+    faces = faces[~across]
+    piece = np.unique(piece[faces[:, 0]], return_inverse=True)[1].reshape(-1)
     body = np.full(len(marked), -1, np.int64)
     body[faces] = piece[:, None]
     pts, count = body >= 0, int(piece.max()) + 1 if len(piece) else 0
@@ -192,7 +235,22 @@ def rigid_bodies(marked, tris, tets, values):
     for name, a in values.items():
         total = np.bincount(body[pts], a[pts], count)
         fields[name] = (total / np.maximum(np.bincount(body[pts], minlength=count), 1)).astype(np.float32)
-    return tris[~on.any(1)], fields
+    warnings = []
+    if across.any():
+        warnings.append(
+            f"{int(across.sum())} faces of rigid pieces have points of two pieces, by NeDO Rigid's Piece "
+            "Attribute, and were left out."
+        )
+    # an edge not shared by exactly two faces is at a hole; faces of two pieces share no points
+    e = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), 1)
+    _, at, shared = np.unique(e, axis=0, return_inverse=True, return_counts=True)
+    holed = len(np.unique(body[e[shared[at.reshape(-1)] != 2, 0]]))
+    if holed:
+        warnings.append(
+            f"{holed} rigid pieces are not closed: their mass and center of mass come out wrong, they depend "
+            "on where the piece is. Close them."
+        )
+    return tris[~on.any(1)], fields, warnings
 
 
 def attrib(geo, kind, name, size):
@@ -234,7 +292,7 @@ def stitches(geo, count):
         ratios.append(prim.attribValue(ratio) if ratio is not None and len(pts) == 3 else 0.0)
     rows = np.array(rows, np.int64).reshape(-1, 3)
     if len(rows) and rows.max() >= count:
-        raise hou.NodeError("The nedo_stitch lines use point numbers the cloth does not have.")
+        raise hou.NodeError("The nedo_stitch lines use point numbers the first input does not have.")
     k = needed(geo, [p.number() for p in lines], "nedo_stitch")
     return rows, np.array(ratios, np.float32), k, len(prims) - len(lines)
 
@@ -274,7 +332,7 @@ def distances(geo, rest):
     ]
     pairs = np.array([[v.point().number() for v in p.vertices()] for p in lines], np.int64).reshape(-1, 2)
     if len(pairs) and pairs.max() >= len(rest):
-        raise hou.NodeError("The nedo_distance lines use point numbers the cloth does not have.")
+        raise hou.NodeError("The nedo_distance lines use point numbers the first input does not have.")
     ids = [p.number() for p in lines]
     length = attrib(geo, "prim", "restlength", 1)
     at_rest = np.linalg.norm(rest[pairs[:, 0]] - rest[pairs[:, 1]], axis=1)  # how far apart they are at rest
@@ -288,13 +346,19 @@ def given(values, ids, default):
     return np.where(values > 0, values, default).astype(np.float32)
 
 
-def pressures(geo, tris, rest):
-    """nedo_pressure surfaces: outward triangles, their group, per group stiffness and scale, how many left out"""
-    rows, group, kept, skipped = [np.empty((0, 3), np.int64)], [np.empty(0, np.int64)], [], 0
+def pressures(geo, tris, rest, solid):
+    """nedo_pressure surfaces: outward triangles, their group, per group stiffness and scale, how many were
+    left out and how many on the points of tetrahedra, solid"""
+    rows, group, kept, skipped, on_tets = [np.empty((0, 3), np.int64)], [np.empty(0, np.int64)], [], 0, 0
     for prim in typed(geo, "nedo_pressure"):
         pts = np.array([v.point().number() for v in prim.vertices()], np.int64)
         if len(pts) and pts.max() >= len(rest):
-            raise hou.NodeError("The nedo_pressure primitives use point numbers the cloth does not have.")
+            raise hou.NodeError(
+                "The nedo_pressure primitives use point numbers the first input does not have."
+            )
+        if solid[pts].any():
+            on_tets += 1
+            continue
         inside = np.zeros(len(rest), bool)
         inside[pts] = True
         surface = tris[inside[tris].all(1)].astype(np.int64)
@@ -311,7 +375,7 @@ def pressures(geo, tris, rest):
         kept.append(prim.number())
     ks = needed(geo, kept, "nedo_pressure")
     scales = given(attrib(geo, "prim", "restscale", 1), kept, 1.0)  # without one, the volume at rest
-    return np.concatenate(rows), np.concatenate(group), ks, scales, skipped
+    return np.concatenate(rows), np.concatenate(group), ks, scales, skipped, on_tets
 
 
 def one_point(geo, kind, count):
@@ -320,7 +384,7 @@ def one_point(geo, kind, count):
     ones = [p for p in prims if p.numVertices() == 1]
     pts = np.array([p.vertices()[0].point().number() for p in ones], np.int64)
     if len(pts) and pts.max() >= count:
-        raise hou.NodeError(f"The {kind} primitives use point numbers the cloth does not have.")
+        raise hou.NodeError(f"The {kind} primitives use point numbers the first input does not have.")
     return ones, pts, len(prims) - len(ones)
 
 
@@ -455,7 +519,63 @@ def attached(geo, pos, taken, frame):
     return pts, k, sources, (body, tri, w, offsets), left_out("nedo_attach", counts)
 
 
-def constraints(geo, tris, rest, solid):
+# a nedo_joint row's attributes, each with what a row without it takes
+JOINT_ATTRIBS = {"joint_type": "", "joint_target": -1, "axis": (0.0, 0.0, 1.0), "limit": 0}
+JOINT_ATTRIBS.update(limit_lower=0.0, limit_upper=0.0, drive=0, drive_stiffness=0.0, drive_damping=0.0)
+JOINT_ATTRIBS.update(collide=0, joint_anchor=None)  # without an anchor a Distance ends on its target point
+
+
+def joints(geo, pos):
+    """nedo_joint rows as the service takes them: their points, the target point (-1 is the world), the type,
+    axis, limits, drive, collide and a Distance's anchor, a Hinge's angles in radians; the driven rows'
+    primitive numbers and what turns their drive_target into the service's units, read every frame; and a
+    warning for those left out"""
+    prims = [p for p in typed(geo, "nedo_joint") if p.numVertices()]
+    found = {}
+    for name, default in JOINT_ATTRIBS.items():
+        a = geo.findPrimAttrib(name)
+        found[name] = [default if a is None else p.attribValue(a) for p in prims]
+    known = [t in JOINT_TYPES for t in found["joint_type"]]
+    alone = [t == "distance" and to < 0 for t, to in zip(found["joint_type"], found["joint_target"])]
+    keep = [i for i in range(len(prims)) if known[i] and not alone[i]]
+    rows = [[v.point().number() for v in prims[i].vertices()] for i in keep]
+    flat = np.array([q for row in rows for q in row], np.int64)
+    if len(keep) and max(flat.max(), max(found["joint_target"][i] for i in keep)) >= len(pos):
+        raise hou.NodeError("The nedo_joint primitives use point numbers the first input does not have.")
+    for i in keep:
+        if found["joint_anchor"][i] is None:
+            found["joint_anchor"][i] = pos[found["joint_target"][i]]
+    pick = {name: np.array([values[i] for i in keep]) for name, values in found.items()}
+    kind = np.array([JOINT_TYPES.index(t) for t in pick["joint_type"]], np.int32)
+    unit = np.where(kind == JOINT_TYPES.index("hinge"), np.pi / 180.0, 1.0)  # degrees on the node
+    drive = pick["drive"].astype(np.int32).reshape(-1)
+    limits = np.stack([pick["limit_lower"], pick["limit_upper"]], -1).reshape(-1, 2) * unit[:, None]
+    fields = {
+        "joint_type": kind,
+        "joint_points": flat,
+        "joint_counts": np.array([len(row) for row in rows], np.int64),
+        "joint_target": pick["joint_target"].astype(np.int64).reshape(-1),
+        "joint_axis": pick["axis"].astype(np.float32).reshape(-1, 3),
+        "joint_limit": pick["limit"].astype(np.int32).reshape(-1),
+        "joint_limits": limits,
+        "joint_drive": drive,
+        "joint_gains": np.stack([pick["drive_stiffness"], pick["drive_damping"]], -1).reshape(-1, 2),
+        "joint_collide": pick["collide"].astype(np.int32).reshape(-1),
+        "joint_anchor": pick["joint_anchor"].astype(np.float32).reshape(-1, 3),
+    }
+    for name in ("joint_limits", "joint_gains"):
+        fields[name] = fields[name].astype(np.float32)
+    driven = (np.array([prims[i].number() for i, on in zip(keep, drive) if on], np.int64), unit[drive > 0])
+    why = "have no joint_type of ball, hinge, slider, weld or distance"
+    warnings = left_out("nedo_joint", {why: known.count(False)})
+    if sum(alone):
+        warnings.append(
+            f"{sum(alone)} Distance joints have no target piece and were left out: they need one."
+        )
+    return fields, driven, warnings
+
+
+def constraints(geo, tris, rest, tets):
     """distance and pressure as the service takes them, the kinds there are, and a warning per kind left out"""
     fields, warnings = {}, []
     pairs, length, k, skipped = distances(geo, rest)
@@ -465,17 +585,14 @@ def constraints(geo, tris, rest, solid):
         warnings.append(
             f"{skipped} nedo_distance primitives are not open lines of 2 points and were left out."
         )
-    if solid:  # tetrahedra have no surface of the cloth's own for a pressure
-        skipped, why = len(typed(geo, "nedo_pressure")), "are on tetrahedra, not cloth,"
-    else:
-        surface, group, k, scale, skipped = pressures(geo, tris, rest)
-        if len(k):
-            fields.update(
-                pressure_triangles=surface, pressure_group=group, pressure_stiffness=k, pressure_scale=scale
-            )
-        why = "are not over a closed, consistently wound part of the cloth enclosing a volume"
-    if skipped:
-        warnings.append(f"{skipped} nedo_pressure primitives {why} and were left out.")
+    solid = np.zeros(len(rest), bool)
+    solid[tets] = True  # tetrahedra have no surface of the cloth's own for a pressure
+    surface, group, k, scale, skipped, on_tets = pressures(geo, tris, rest, solid)
+    if len(k):
+        fields.update(pressure_triangles=surface, pressure_group=group, pressure_stiffness=k)
+        fields["pressure_scale"] = scale
+    why = "are not over a closed, consistently wound part of the cloth enclosing a volume"
+    warnings += left_out("nedo_pressure", {"are on tetrahedra, not cloth,": on_tets, why: skipped})
     return fields, warnings
 
 
@@ -485,8 +602,9 @@ def wind_at(asset, frame):
     return tuple(speed * v for v in asset.parmTuple("wind").evalAtFrame(frame))
 
 
-def settings_at(asset, start):
+def settings_at(asset, start, cloth0):
     s = {name: asset.parm(name).evalAtFrame(start) for name in PARMS}
+    s["backend"] = backend(asset, cloth0)
     s.update({name: bool(asset.parm(name).evalAtFrame(start)) for name in TOGGLES})
     for name in OPTIONAL:
         on = asset.parm("use_" + name).evalAtFrame(start)
@@ -509,16 +627,17 @@ def settings_at(asset, start):
             else None,
         }
     s.update(MATERIAL)
-    s["wind"], s["wind_drag"] = wind_at(asset, start), asset.parm("winddrag").evalAtFrame(start)
+    s["wind_drag"] = asset.parm("winddrag").evalAtFrame(start)  # the wind itself comes with each frame
     # Time Scale: the solver takes its time step from the frame rate
     s["fps"] = hou.fps() / asset.parm("timescale").evalAtFrame(start)
-    return s
+    return {n: v for n, v in s.items() if n not in NEWTON_OFF} if newton else s
 
 
 def cook(sop):
     asset = sop.parent()
     frame = int(round(hou.frame()))
     start = asset.evalParm("startframe")
+    show_backend(asset, backend(asset, sop.inputs()[2].geometry()))  # the cloth at the start frame
     if frame <= start:
         return
     try:
@@ -553,22 +672,75 @@ def cook(sop):
         return
     except client.ServiceError as e:
         raise hou.NodeError(str(e)) from None
+    pos, geo = reply["positions"], sop.geometry()
+    if geo.pointCount() != len(pos):
+        raise hou.NodeError(
+            f"The first input has {geo.pointCount()} points here and {len(pos)} at the start frame."
+        )
+    geo.setPointFloatAttribValuesFromString("P", pos.astype(np.float32).tobytes())
+    motion(geo, sess, reply)  # before the warnings: a verb's run clears them
     if sess.get("stopped") == frame:
         sop.addWarning(
             f"Interrupted. This is frame {start + sess['last']}. Play or go to another frame to simulate on."
         )
-    for text in sess["warnings"]:
+    for text in sess["warnings"] + reply.get("warnings", []):  # the service's: what Newton warned of
         sop.addWarning(text)
-    pos, geo = reply["positions"], sop.geometry()
-    if geo.pointCount() != len(pos):
-        raise hou.NodeError(
-            f"The cloth has {geo.pointCount()} points here and {len(pos)} at the start frame."
+    for text in unused(asset, sess, start):
+        sop.addWarning(text)
+    grab = GRABS.get(asset.sessionId(), {})
+    if grab.get("left"):
+        sop.addWarning(
+            f"The NeDO Brush holds the {len(grab['ids'])} points nearest where it picked, and not "
+            f"{grab['left']} more within its radius. Make the radius smaller to hold what it covers."
         )
-    geo.setPointFloatAttribValuesFromString("P", pos.astype(np.float32).tobytes())
     values = {f"energy_{k}": v for k, v in reply.get("energy", {}).items()}
     for name, value in {**values, **reply.get("metrics", {})}.items():
         geo.addAttrib(hou.attribType.Global, name, type(value)(0))
         geo.setGlobalAttribValue(name, value)
+
+
+def unused(asset, sess, start):
+    """a warning for what is set on the Solver and the solve does not use: keyframes it reads at the start
+    only, wind with nothing it moves"""
+    found, newton = [], sess["backend"] == "newton"
+    by = "NeDO in Newton" if newton else "Body Motion" if sess["body_motion"] else None
+    labels = {"body": "Collider Stiffness", "cloth": "Cloth Stiffness"}  # Newton has the first, grayed
+    for name, label in list(labels.items())[: 1 if newton else 2]:
+        if by and asset.parm(name + "_contact_stiffness").isTimeDependent():
+            found.append(f"{label} is keyframed, and {by} keeps its value at the start frame.")
+    blown = any(wind_at(asset, start)) or any(p.isTimeDependent() for p in asset.parmTuple("wind"))
+    if blown and not sess["particles"]:
+        found.append(
+            "Built-in Wind moves cloth and solids, and there are only rigid pieces here: it does nothing."
+        )
+    return found
+
+
+def vector(geo, name, values):
+    """a point vector attribute set to values, (N, 3)"""
+    if geo.findPointAttrib(name) is None:
+        geo.addAttrib(hou.attribType.Point, name, (0.0, 0.0, 0.0)).setOption("type", "vector")
+    geo.setPointFloatAttribValuesFromString(name, values.astype(np.float32).tobytes())
+
+
+def motion(geo, sess, reply):
+    """what the solve moved besides P: v, a rigid piece's spin w on its points, as an unpacked RBD piece has
+    them, and the normals that came in, made again as Houdini's Normal SOP does at its defaults"""
+    vector(geo, "v", reply["velocities"])
+    if "spins" in reply:
+        w = np.zeros((geo.pointCount(), 3), np.float32)
+        on = sess["rigid"] >= 0
+        w[on] = reply["spins"][sess["rigid"][on]]
+        vector(geo, "w", w)
+    for typ, a in ((0, geo.findPointAttrib("N")), (1, geo.findVertexAttrib("N"))):  # on points, on vertices
+        if a is not None and a.dataType() == hou.attribData.Float and a.size() == 3:
+            verb, out = hou.sopNodeTypeCategory().nodeVerb("normal"), hou.Geometry()
+            verb.setParms({"type": typ})
+            verb.execute(out, [geo])  # into the cooking geometry itself it changes nothing
+            if typ == 0:
+                geo.setPointFloatAttribValuesFromString("N", out.pointFloatAttribValuesAsString("N"))
+            else:
+                geo.setVertexFloatAttribValuesFromString("N", out.vertexFloatAttribValuesAsString("N"))
 
 
 def cook_collider(sop):
@@ -612,7 +784,7 @@ def session(sop, asset, start):
     """the node's session, opened again when the start-frame inputs, the exclude group or a parameter changed"""
     cloth0 = sop.inputs()[2].geometry()  # the asset's Time Shift: the cloth at the start frame
     exclude = asset.evalParm("excludegroup").strip()
-    settings = settings_at(asset, start)
+    settings = settings_at(asset, start, cloth0)
     pos0 = points(cloth0)
     tet_count = cloth0.countPrimType(hou.primType.Tetrahedron)
     solid = tet_count > 0  # tetrahedra are solids, polygons cloth; both may come in one geometry
@@ -637,9 +809,12 @@ def session(sop, asset, start):
             a = attrib(cloth0, "point", name, 1)
             extra[name] = np.full(len(pos0), value, np.float32) if a is None else np.where(a > 0, a, value)
         extra["nedo_rigid"] = marked
-    cons0 = sop.inputs()[3].geometry() if asset.input(1) is not None else None  # also a Time Shift
+        extra["nedo_piece"] = piece_names(cloth0)
+        extra["angular_velocity"] = attrib(cloth0, "point", "w", 3)  # a piece's spin, as RBD pieces have it
+    wired = asset.input(1) is not None
+    cons0 = sop.inputs()[3].geometry() if wired else hou.Geometry()  # also a Time Shift; none is no rows
     cons_ids = None
-    if cons0 is not None:
+    if wired:
         cons_ids = (cons0.primCount(), cons0.vertexCount(), repr(cons0.topologyDataId()))
         cons_ids += tuple(
             repr(a.dataId())
@@ -653,6 +828,7 @@ def session(sop, asset, start):
                 "restscale",
                 "target_pts",
                 "target_weights",
+                *JOINT_ATTRIBS,  # not drive_target, which is read every frame
             )
         )
     collider0 = sop.inputGeometryAtFrame(start, 1)
@@ -665,7 +841,7 @@ def session(sop, asset, start):
     if collider0 is not None:
         counts += (len(body0), collider0.primCount(), repr(collider0.topologyDataId()))
     quick = (sig.hexdigest(), counts, repr(cloth0.topologyDataId()), cons_ids, exclude, start)
-    quick += (tuple(sorted(settings.items())),)
+    quick += (tuple(sorted(settings.items())), wind_at(asset, start))  # the wind comes with each frame
     sess = SESSIONS.get(asset.sessionId())
     # the attach targets are read by path, not as an input: their points at the start frame are looked at too
     if (
@@ -683,11 +859,11 @@ def session(sop, asset, start):
         tris, tets = np.empty((0, 3), np.int32), tetrahedra(cloth0)
     else:
         tris = triangles(cloth0, "cloth")
-    rigid = {}
+    rigid, rigid_warnings = {}, []
     if marked.any():
         values = {n: extra.pop(n) for n in ("rigid_density", "rigid_friction")}
-        marked = extra.pop("nedo_rigid")
-        tris, rigid = rigid_bodies(marked, tris, tets, values)
+        marked, names = extra.pop("nedo_rigid"), extra.pop("nedo_piece")
+        tris, rigid, rigid_warnings = rigid_bodies(marked, tris, tets, values, names)
     if solid:
         per_tet = {n: extra.pop(n) for n in ("tet_density", "tet_stiffness_scale", "young_modulus")}
         if mixed:
@@ -705,19 +881,14 @@ def session(sop, asset, start):
         groups = scale_groups(len(pos0), tris, tets, extra["tet_stiffness_scale"], extra["tet_density"])
         if groups is not None:
             extra["groups"] = groups
-    seams, ratios, skipped = np.empty((0, 3), np.int64), np.empty(0, np.float32), 0
-    seam_k = np.empty(0, np.float32)
-    penalties, omitted, pins = {}, [], np.empty(0, np.int64)
-    soft, soft_k, glued_pts, glued_k, sources = np.empty(0, np.int64), np.empty(0, np.float32), [], [], []
-    glue = (np.empty((0, 3), np.float32), np.empty((0, 3), np.int64), np.empty((0, 3)), np.empty((0, 3)))
-    if cons0 is not None:
-        foreign(cons0)
-        seams, ratios, seam_k, skipped = stitches(cons0, len(pos0))
-        rest = pos0 if extra["rest"] is None else extra["rest"]
-        penalties, omitted = constraints(cons0, tris, rest, solid and not mixed)
-        pins, soft, soft_k, more = pinned(cons0, len(pos0))
-        glued_pts, glued_k, sources, glue, also = attached(cons0, pos0, soft, start)
-        omitted += more + also
+    foreign(cons0)
+    seams, ratios, seam_k, skipped = stitches(cons0, len(pos0))
+    rest = pos0 if extra["rest"] is None else extra["rest"]
+    penalties, omitted = constraints(cons0, tris, rest, tets)
+    pins, soft, soft_k, more = pinned(cons0, len(pos0))
+    glued_pts, glued_k, sources, glue, also = attached(cons0, pos0, soft, start)
+    joined, driven, other = joints(cons0, pos0) if wired else ({}, (np.empty(0, np.int64), np.empty(0)), [])
+    omitted += more + also + other
     # attachments: the soft pins follow the cloth input, then the nedo_attach ones
     att_ids = np.concatenate([soft, glued_pts]).astype(np.int64)
     att_k = np.concatenate([soft_k, glued_k]).astype(np.float32)
@@ -726,12 +897,10 @@ def session(sop, asset, start):
         warnings.append(
             f"{skipped} nedo_stitch primitives are not open lines of 2 or 3 points and were left out."
         )
-    warnings += omitted
-    held = int((rigid["rigid"][np.concatenate([pins, att_ids])] >= 0).sum()) if rigid else 0
-    if held:
-        warnings.append(
-            f"{held} pins or attachments are on rigid pieces and were left out: they cannot be held yet."
-        )
+    warnings += omitted + rigid_warnings
+    if len(joined.get("joint_type", ())) and not rigid:
+        n = len(joined["joint_type"])
+        warnings.append(f"{n} nedo_joint primitives are not on rigid pieces and were left out.")
     body_faces = np.empty((0, 3), np.int32)
     if collider0 is not None:
         body_faces = triangles(collider0, "collider")
@@ -750,13 +919,14 @@ def session(sop, asset, start):
             kept.deletePrims([kept.prim(p.number()) for p in prims], keep_points=True)
             body_faces = triangles(kept, "collider")
     key = repr(quick[:1] + quick[4:] + (sources,)).encode() + tris.tobytes() + tets.tobytes() + pins.tobytes()
-    key += b"".join(a.tobytes() for a in [*penalties.values(), *glue, att_ids, att_k])
+    key += b"".join(a.tobytes() for a in [*penalties.values(), *joined.values(), *glue, att_ids, att_k])
     key = hashlib.blake2b(key + seams.tobytes() + ratios.tobytes() + seam_k.tobytes() + body_faces.tobytes())
     if sess is not None and sess["key"] == key.hexdigest():
         sess["quick"], sess["targets"] = quick, digest(glue[0])
         sess["warnings"] = warnings  # what is left out adds nothing to the key, so they may be new
+        sess["driven"] = driven  # nor do the driven rows' primitive numbers
         return sess
-    if settings["body_motion"] is not None and not len(body0):
+    if settings.get("body_motion") is not None and not len(body0):
         raise hou.NodeError("Body Motion needs a collider.")
     close(asset)
     c = service()
@@ -789,11 +959,14 @@ def session(sop, asset, start):
         msg["velocity"] = extra["v"]
     msg.update({n: a for n, a in extra.items() if a is not None and n != "v"})
     msg.update(penalties)
+    msg.update(joined)
     msg.update(rigid)
     reply = c.post("/sessions/open", msg)
     sess = {"session": reply["session"], "quick": quick, "key": key.hexdigest(), "last": 0}
     sess.update(pins=pins, att=soft, glued=glue[1:], warnings=warnings, body_count=len(body0), solve=0.0)
-    sess.update(sources=sources, targets=digest(glue[0]))
+    sess.update(sources=sources, targets=digest(glue[0]), driven=driven, rigid=rigid.get("rigid"))
+    sess.update(backend=settings["backend"], body_motion=settings.get("body_motion") is not None)
+    sess["particles"] = bool(len(tris) or len(tets))  # cloth or solids, which the wind moves
     sess["sent"] = {}  # frame -> digest of the collider and the attach targets it was simulated with
     SESSIONS[asset.sessionId()] = sess
     return sess
@@ -822,7 +995,9 @@ def advance(sop, asset, sess, k, start, hand=True):
 
 def simulate(sop, asset, sess, k, start, stay=False):
     c, first = service(), sess["last"] + 1
-    stiffness = {n: asset.parm(n + "_contact_stiffness") for n in ("body", "cloth")}
+    # the contact stiffnesses may be keyframed: NeDO takes them each frame, NeDO in Newton at the start only
+    keyed = ("body", "cloth") if sess["backend"] == "nedo" else ()
+    stiffness = {n: asset.parm(n + "_contact_stiffness") for n in keyed}
     with hou.InterruptableOperation(
         "NeDO", long_operation_name="Simulating NeDO cloth", open_interrupt_dialog=True
     ) as op:
@@ -847,12 +1022,21 @@ def simulate(sop, asset, sess, k, start, stay=False):
                     cloth[sess["pins"]],
                     np.concatenate([cloth[sess["att"]], on]),
                 )
+            if len(sess["driven"][0]):  # the drives' targets, which may be keyframed
+                prims, unit = sess["driven"]
+                cons = sop.inputs()[3].inputs()[0].geometryAtFrame(start + j)
+                values = np.zeros(cons.primCount(), np.float32)
+                if cons.findPrimAttrib("drive_target") is not None:
+                    values = np.array(cons.primFloatAttribValues("drive_target"), np.float32)
+                if len(values) <= prims.max():
+                    raise hou.NodeError(f"The constraints change their primitives at frame {start + j}.")
+                msg["joint_targets"] = (values[prims] * unit).astype(np.float32)
             if asset.sessionId() in GRABS:
                 msg["grab"] = GRABS[asset.sessionId()]
             if stay:
                 msg["from"] = j
             msg["wind"] = np.float32(wind_at(asset, start + j))  # may be keyframed too
-            for name, parm in stiffness.items():  # the contact stiffnesses may be keyframed
+            for name, parm in stiffness.items():
                 value = parm.evalAtFrame(start + j)
                 if value != parm.evalAtFrame(start):
                     msg[name + "_stiffness"] = value

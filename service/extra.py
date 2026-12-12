@@ -1,6 +1,8 @@
 """Penalties upstream doesn't have, added to its energy the way its StitchEnergy is: wrap the energy,
 add our values and gradients to its own. The network only sees the summed gradient."""
 
+import math
+
 import torch
 import warp as wp
 from nedo.energy import StitchEnergy
@@ -190,6 +192,11 @@ def _wind(
             wp.atomic_add(values, 3, -wp.dot(force, x[i]))
         if gradient.shape[0] > 0:
             gradient[i] = gradient[i] - force
+
+
+def wind_pull(drag, dt):
+    """Wind Drag, per second, as the part of its way to the wind's velocity a point's velocity goes in a step dt"""
+    return 1.0 - math.exp(-drag * dt)
 
 
 def volumes(x, tris, group, count):

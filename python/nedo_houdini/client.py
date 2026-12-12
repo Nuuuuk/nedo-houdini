@@ -14,7 +14,6 @@ from . import wire
 HOST = "127.0.0.1"
 PORT = 47560
 SERVICE_NAME = "nedo_houdini"
-SERVICE_VERSION = 12
 CLIENT_ID = uuid.uuid4().hex
 MAX_LOG_BYTES = 4_000_000
 
@@ -105,9 +104,9 @@ class Client:
             conn.close()
         if not isinstance(health, dict) or health.get("service") != SERVICE_NAME:
             raise in_use
-        if health.get("version") != SERVICE_VERSION:
+        if health.get("version") != wire.SERVICE_VERSION:
             raise ServiceError(
-                f"A NeDO service of another version (v{health.get('version')}, this one needs v{SERVICE_VERSION}) "
+                f"A NeDO service of another version (v{health.get('version')}, this one needs v{wire.SERVICE_VERSION}) "
                 f"is running on port {self.port}. Close the Houdini sessions that use it, then cook again."
             )
         return health

@@ -7,6 +7,7 @@ import numpy as np
 import hou
 
 from . import node as solver
+from .wire import GRAB_SLOTS
 
 STATE = "nedo_brush"
 # the viewport's shading without and with the wireframe over it, which W goes between
@@ -15,7 +16,6 @@ WIRE = {
     hou.glShadingType.Flat: hou.glShadingType.FlatWire,
 }
 PLAIN = {wire: plain for plain, wire in WIRE.items()}
-SLOTS = 256  # the most points a grab holds, as the service's
 HUD = {
     "title": "NeDO Brush",
     "desc": "Grab what the solver simulates and drag it. The timeline plays while you hold on, to its end.",
@@ -52,7 +52,8 @@ def edges(geo):
 def pick(pos, origin, direction, radius, edges):
     """the point of pos the ray sees first, and the points within radius of it that the mesh joins to it without
     leaving the radius, with a weight that falls to 0 at the radius: not what lies under it, another piece or a
-    fold of the same one. None when the ray passes everything by more than the radius"""
+    fold of the same one, the GRAB_SLOTS nearest; and how many more there were. None when the ray passes everything
+    by more than the radius"""
     rel = pos - origin
     along = rel @ direction
     off = np.linalg.norm(rel - along[:, None] * direction, axis=1)
@@ -75,9 +76,10 @@ def pick(pos, origin, direction, radius, edges):
         if reached.sum() == count:
             break
     ids = np.flatnonzero(reached)
-    ids = ids[np.argsort(d2[ids])[:SLOTS]]
+    left = max(len(ids) - GRAB_SLOTS, 0)
+    ids = ids[np.argsort(d2[ids])[:GRAB_SLOTS]]
     weights = (1 - d2[ids] / (radius * radius)) ** 2
-    return center, ids.astype(np.int32), weights.astype(np.float32)
+    return center, ids.astype(np.int32), weights.astype(np.float32), left
 
 
 def on_plane(origin, direction, point, normal):
@@ -185,7 +187,7 @@ class Brush:
             if found is None:
                 self.show(None)
                 return False
-            center, ids, weights = found
+            center, ids, weights, left = found
             pos = solver.points(geo)[ids]
             if not left or reason not in (hou.uiEventReason.Start, hou.uiEventReason.Picked):
                 self.show(pos, (0.2, 0.8, 1.0, 1.0))  # what a click here would take hold of
@@ -197,6 +199,7 @@ class Brush:
                 "weights": weights,
                 "pos": pos.copy(),
             }
+            self.held["left"] = left
             hou.ui.addEventLoopCallback(self.tick)
             if not hou.playbar.isPlaying() and not self.at_end():
                 hou.playbar.play()
@@ -210,6 +213,7 @@ class Brush:
             "ids": held["ids"],
             "targets": targets,
             "stiffness": held["weights"] * np.float32(self.strength),
+            "left": held["left"],  # not held: more points than GRAB_SLOTS in the radius
         }
         self.show(targets, (1.0, 0.6, 0.1, 1.0))
         return True
@@ -266,6 +270,8 @@ def template():
         hou.parmTemplateType.Float,
         name="strength",
         label="Strength",
+        help="How hard the brush pulls cloth and solids. A rigid piece is pulled by a fixed spring, whatever "
+        "this is.",
         min_limit=1.0,
         max_limit=10000.0,
         default_value=1000.0,

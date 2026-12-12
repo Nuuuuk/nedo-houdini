@@ -5,19 +5,22 @@ a particle's contact with a shape is damped by the particles' own damping, not b
 shape's, and our penalties (extra.py) are added to its forces before the network sees them.
 """
 
-import math
+import contextlib
+import re
 import threading
+import warnings
+from collections import Counter
 
 import newton
 import numpy as np
 import warp as wp
 from newton_neural.nedo import SolverNeDO
+from nedo_houdini.wire import GRAB_SLOTS
 
 import extra
 
 wp.set_module_options({"enable_backward": False})
 
-GRAB_SLOTS = 256  # the most points a grab holds
 INITIALIZATION = {
     "inertial": "inertia-velocity-only",
     "adaptive": "inertia-adaptive",
@@ -25,7 +28,65 @@ INITIALIZATION = {
 }
 # the cloth NeDO trained with: stretch and area stiffness in N/m, bend stiffness. The scales multiply them
 TRI_KE, TRI_KA, EDGE_KE = 10.0, 20.0, 1.0e-3
-DAMPING = 0.5  # of a rigid body's contact, as a part of critical
+# a held body's spring, Newton's Picking defaults: stiffness [1/s^2], damping [1/s], the most acceleration [g]
+PICK_STIFFNESS, PICK_DAMPING, PICK_MAX_ACCELERATION = 500.0, 45.0, 5.0
+# Newton's warnings the node shows in plain words, by what they say, {} the first number in it; the others as
+# they are
+PLAIN = {
+    "Inertia validation corrected": "Newton corrected the mass or inertia of {} rigid pieces it found "
+    "invalid, as it does for an open, a very small or a thin one.",
+    "another joint already connects these bodies": "Two joints connect the same two pieces: each patch of "
+    "Group points is one joint, and each of the two has one joined to the other. Put Group on one side of "
+    "where they meet only; a piece wholly in Group is one patch, so for a chain put it on the points at one "
+    "end of each link.",
+}
+# float32 keeps 24 bits: a coordinate is off by up to 2^-24 of its size, and each of Houdini's transforms (a
+# matrix product and a translation) adds a few such steps. Our own constant: 1e-5, some 80 of them, takes
+# several transforms with room and is a micrometre on a piece 10 cm from the origin. A point within that part
+# of the largest coordinate of a point or a line is on it
+ON = 1e-5
+JOINTS = ("ball", "hinge", "slider", "weld", "distance")  # a Joint row's joint_type
+
+
+@wp.kernel
+def _drag(
+    held: wp.array[wp.int32],
+    local: wp.array[wp.vec3],
+    targets: wp.array[wp.vec3],
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_mass: wp.array[float],
+    body_inv_inertia: wp.array[wp.mat33],
+    body_f: wp.array[wp.spatial_vector],
+):
+    """a held body pulled by its point towards the target: newton/_src/viewer/kernels.py's
+    apply_picking_force_kernel, a body per thread, with the inertia at the point Picking finds for a free
+    body, (J H^-1 J^T)^-1 in the body's frame. Its eigenvalues are within Picking's cap, the mass"""
+    b = wp.tid()
+    if held[b] == 0:
+        return
+    X = body_q[b]
+    p = wp.transform_point(X, local[b])
+    offset = p - wp.transform_point(X, body_com[b])
+    v = newton.math.velocity_at_point(body_qd[b], offset)
+    accel = PICK_STIFFNESS * (targets[b] - p) - PICK_DAMPING * v
+    mass = body_mass[b]
+    max_acceleration = PICK_MAX_ACCELERATION * 9.81
+    r = wp.transform_get_rotation(X)
+    arm = wp.skew(local[b] - body_com[b])
+    inertia_at_point = wp.inverse(wp.identity(3, float) / mass - arm * body_inv_inertia[b] * arm)
+    force = wp.quat_rotate(r, inertia_at_point * wp.quat_rotate_inv(r, accel))
+    if wp.length(force) > max_acceleration * mass:
+        force = force * (max_acceleration * mass / wp.length(force))
+    torque = wp.cross(offset, force)
+    torque_body = wp.quat_rotate_inv(r, torque)
+    rotational_acceleration_sq = wp.dot(torque_body, body_inv_inertia[b] * torque_body) / mass
+    if not wp.isfinite(rotational_acceleration_sq):
+        torque = wp.vec3(0.0)
+    elif rotational_acceleration_sq > max_acceleration * max_acceleration:
+        torque = torque * (max_acceleration / wp.sqrt(rotational_acceleration_sq))
+    wp.atomic_add(body_f, b, wp.spatial_vector(force, torque))
 
 
 @wp.kernel
@@ -37,9 +98,40 @@ def _place(ids: wp.array[wp.int32], targets: wp.array[wp.vec3], q: wp.array[wp.v
 
 
 @wp.kernel
+def _carry(ids: wp.array[wp.int32], poses: wp.array[wp.transform], body_q: wp.array[wp.transform]):
+    """the anchors where their pins take them: kinematic bodies, which the solver does not move"""
+    i = wp.tid()
+    body_q[ids[i]] = poses[i]
+
+
+@wp.kernel
+def _most(rigid: wp.array[wp.int32], soft: wp.array[wp.int32], most: wp.array[wp.int32]):
+    """the most contacts a step of the frame found, between shapes and of particles on shapes"""
+    most[0] = wp.max(most[0], rigid[0])
+    most[1] = wp.max(most[1], soft[0])
+
+
+@wp.kernel
 def _subtract(gradient: wp.array[wp.vec3], forces: wp.array[wp.vec3]):
     i = wp.tid()
     forces[i] = forces[i] - gradient[i]
+
+
+@wp.kernel
+def _wind(
+    wind: wp.array[wp.vec3],
+    pull: float,
+    dt: float,
+    gravity: wp.array[wp.vec3],
+    mass: wp.array[float],
+    qd: wp.array[wp.vec3],
+    f: wp.array[wp.vec3],
+):
+    """extra.py's _wind as the external force upstream puts in the step's inertial target: over the step a
+    particle's velocity, gravity's change in it, goes the part pull of its way to the wind's"""
+    i = wp.tid()
+    if wp.length_sq(wind[0]) > 0.0:
+        f[i] = f[i] + mass[i] * pull * (wind[0] - qd[i] - gravity[0] * dt) / dt
 
 
 class Solver(SolverNeDO):
@@ -62,17 +154,12 @@ class Solver(SolverNeDO):
 class Extra:
     """extra.py's penalties on Newton's arrays. Its kernels write gradients; the solver wants forces"""
 
-    def __init__(self, model, dt, stitches, attachments, distance, pressure, grab, wind):
+    def __init__(self, model, stitches, attachments, pressure, grab):
         self.count = model.particle_count
         self.gradient = wp.zeros(self.count, dtype=wp.vec3)
         self.values = wp.empty(0, dtype=float)
-        self.stitches, self.attachments, self.distance, self.pressure = (
-            stitches,
-            attachments,
-            distance,
-            pressure,
-        )
-        self.grab, self.wind, self.dt, self.mass = grab, wind, dt, model.particle_mass
+        self.stitches, self.attachments, self.pressure = stitches, attachments, pressure
+        self.grab = grab
         if pressure is not None:
             self.volume = wp.zeros(len(pressure[2]), dtype=float)
 
@@ -84,9 +171,6 @@ class Extra:
             wp.launch(
                 extra._stitch_rows, max(len(rows), len(ids)), [x, rows, ratios, k, ids, targets, att_k, v, g]
             )
-        if self.distance is not None:
-            pairs, rest, k = self.distance
-            wp.launch(extra._distance, len(pairs), [x, pairs, rest, k, v, g])
         if self.pressure is not None:
             tris, group, target, k = self.pressure
             self.volume.zero_()
@@ -94,10 +178,6 @@ class Extra:
             wp.launch(extra._pressure, len(tris), [x, tris, group, self.volume, target, k, v, g])
         ids, targets, k = self.grab
         wp.launch(extra._grab, len(ids), [x, ids, targets, k, v, g])
-        if self.wind is not None:
-            velocity, pull = self.wind
-            inputs = [x, solver.inertia, solver.particle_q_prev, self.mass, velocity, self.dt, pull, v, g]
-            wp.launch(extra._wind, self.count, inputs)
         wp.launch(_subtract, self.count, [g, solver.particle_forces])
 
 
@@ -108,40 +188,186 @@ def rotate(q, p):
     return p + w * t + np.cross(u, t)
 
 
+def joint_kind(sides, size):
+    """the joint the pins of a piece make, as their points and their targets lie: ("ball", None) at one
+    point, ("revolute", axis) about one line, ("fixed", None) otherwise; the side that holds more wins, as
+    points fanning out on either side hold more. Within ON times size, the largest coordinate of the piece and
+    the targets, of a point or a line is on it"""
+    found = []
+    for p in sides:
+        off = np.asarray(p, np.float64) - np.mean(p, 0)
+        axis = np.linalg.svd(off)[2][0]
+        if np.linalg.norm(off, axis=1).max() <= ON * size:
+            found.append((0, "ball", None))
+        elif np.linalg.norm(off - np.outer(off @ axis, axis), axis=1).max() <= ON * size:
+            found.append((1, "revolute", axis))
+        else:
+            found.append((2, "fixed", None))
+    return max(found, key=lambda f: f[0])[1:]
+
+
+def rigid_motion(p, v, w, com):
+    """a piece's start motion from its points p and their velocities v: its velocity at its center of mass com
+    and its spin, and whether v is off a rigid motion by more than 1% of its size. With w
+    the spin, as an RBD piece carries it, the mean of v is the velocity at the points' mean, whether v has the
+    spin in it, as on an unpacked piece, or not; without, both are the least squares fit to v, which a rigid
+    motion meets exactly"""
+    p, v = np.asarray(p, np.float64), np.asarray(v, np.float64)
+    r, at = p - p.mean(0), v.mean(0)  # the velocity at the points' mean, as w x r sums to 0 over them
+    size, off = np.sqrt((v * v).sum(1).mean()), False  # still points are a rigid motion: 0 is not above 0
+    if w is None:  # v - at = w x r for every point, linear in w: its columns are the axes crossed with r
+        turns = np.stack([np.cross(axis, r) for axis in np.eye(3)], -1)
+        w = np.linalg.lstsq(turns.reshape(-1, 3), (v - at).ravel(), rcond=None)[0]
+        off = np.sqrt(((v - at - np.cross(w, r)) ** 2).sum(1).mean()) > 0.01 * size  # our own measure
+    w = np.asarray(w, np.float64)
+    return (at + np.cross(w, np.asarray(com, np.float64) - p.mean(0)), w), bool(off)
+
+
+@contextlib.contextmanager
+def noted(lines):
+    """the Python warnings of the block, Newton's among them, to the log, and those for the user (UserWarning)
+    to lines: one line each, with a count when it came more than once"""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        yield
+    for w in caught:
+        print(f"{w.category.__name__}: {w.message}", flush=True)
+    found = Counter(
+        next(
+            (plain.format(*re.findall(r"\d+", t)) for said, plain in PLAIN.items() if said in t),
+            f"Newton: {t}",
+        )
+        for t in (str(w.message).splitlines()[0] for w in caught if issubclass(w.category, UserWarning))
+    )
+    for t, n in found.items():
+        lines.append(t + (f" ({n} times)" if n > 1 else ""))
+
+
+def material(ke, kd, mu, density, margin):
+    """a shape's contact stiffness, damping and friction, its density, and the margin it keeps"""
+    cfg = newton.ModelBuilder.ShapeConfig()
+    cfg.ke, cfg.kd, cfg.mu, cfg.density, cfg.margin = float(ke), float(kd), float(mu), float(density), margin
+    return cfg
+
+
+def at(p):
+    """a frame at the point p, in the world's axes"""
+    return wp.transform(wp.vec3(*p.tolist()), wp.quat_identity())
+
+
+def per_tet(m, name, count, default):
+    return np.asarray(m[name], np.float64) if name in m else np.full(count, default)
+
+
 class Session:
     """one node's simulation; frame k is k frames after the start frame"""
 
     def __init__(self, m, Canceled):
-        s = m["settings"]
         self.cancel, self.Canceled = threading.Event(), Canceled
         self.deterministic, self.joint_config = False, None
+        self.notes = []  # what Newton warned of as the session was made, shown with every frame
+        with noted(self.notes):
+            self.build(m)
+
+    def build(self, m):
+        """the model stage by stage, in the order Newton numbers its particles, bodies and joints: particles,
+        rigid pieces and their anchors, joints, constraint rows, ground and collider; then the solver, the
+        penalties and the recorded step"""
+        s = m["settings"]
         self.substeps = int(s["substeps"])
-        self.dt = dt = 1.0 / (s["fps"] * self.substeps)
-        self.pos0 = pos0 = np.asarray(m["positions"], np.float32)
-        count = len(pos0)
-        rest = np.asarray(m.get("rest", pos0), np.float32)
-        vel0 = np.asarray(m.get("velocity", np.zeros_like(pos0)), np.float32)
-        tris = np.asarray(m.get("triangles", ()), np.int64).reshape(-1, 3)
-        tets = np.asarray(m.get("tets", ()), np.int64).reshape(-1, 4)
-        self.rigid = rigid = np.asarray(m.get("rigid", np.full(count, -1)), np.int64)  # a point's body, or -1
+        self.dt = 1.0 / (s["fps"] * self.substeps)
+        self.pos0 = np.asarray(m["positions"], np.float32)
+        # a point's body, or -1
+        self.rigid = np.asarray(m.get("rigid", np.full(len(self.pos0), -1)), np.int64)
+        rest = np.asarray(m.get("rest", self.pos0), np.float32)
         radius = float(s["body_contact_radius"])
         builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, -float(s["gravity"]), 0.0))
-        zero, turn = wp.vec3(0.0), wp.quat_identity()
-
-        def material(ke, kd, mu, density=1000.0):
-            cfg = newton.ModelBuilder.ShapeConfig()
-            cfg.ke, cfg.kd, cfg.mu, cfg.density, cfg.margin = (
-                float(ke),
-                float(kd),
-                float(mu),
-                float(density),
-                radius,
+        self.particle = self.add_particles(builder, m, s, rest, radius)
+        # a point in no face and no tetrahedron is not simulated: pins and rows on one are left out
+        stray = (self.particle < 0) & (self.rigid < 0)
+        pins, att_ids = np.asarray(m["pin_ids"], np.int64), np.asarray(m["attachment_ids"], np.int64)
+        self.pins, self.pin_rows = pins, np.flatnonzero(self.particle[pins] >= 0)
+        self.pin_ids = self.particle[pins[self.pin_rows]]
+        for i in self.pin_ids.tolist():  # moved, not solved
+            builder.particle_flags[i] = int(builder.particle_flags[i]) & ~int(newton.ParticleFlags.ACTIVE)
+        joined = self.joint_rows(m)
+        # the points that hold pieces to their anchors: the hard pins on pieces, then the attachments on them,
+        # which on a piece hold as hard pins, to their own targets
+        self.ball_rows = np.flatnonzero(self.rigid[pins] >= 0)
+        self.held_rows = np.flatnonzero(self.rigid[att_ids] >= 0)
+        held = np.concatenate([pins[self.ball_rows], att_ids[self.held_rows]])
+        balls0 = self.anchored(m["pins"], m["attachments"], np.empty((len(held), 3), np.float32))
+        if len(self.held_rows):
+            self.notes.append(
+                f"{len(self.held_rows)} soft pins or attachments are on rigid pieces: there they hold hard, as "
+                "pins, and their Stiffness is not used. Joint Stiffness holds them."
             )
-            return cfg
+        world = {child for _, child, parent, _ in joined if parent < 0}
+        self.body_count = self.add_pieces(builder, m, set(self.rigid[held].tolist()) | world, radius)
+        self.anchors, anchor_ids = self.add_anchors(builder, held, balls0)
+        drives = self.add_joints(builder, m, joined, at)
+        lengths, astray = self.add_rows(builder, m, stray)
+        astray += int(stray[pins].sum()) + int(stray[att_ids].sum())
+        if astray:
+            self.notes.append(
+                f"{astray} pins or constraint rows are on points in no face or tetrahedron and were left "
+                "out: only the points of faces and tetrahedra are simulated."
+            )
+        body0 = self.add_static(builder, m, s, radius)
+        builder.color()
+        self.model = model = builder.finalize()
+        if lengths:  # add_spring takes the length the two points start at, a row has its own
+            model.spring_rest_length.assign(np.asarray(lengths, np.float32))
+        self.com = model.body_com.numpy()  # in the body's frame
+        self.solver = self.make_solver(model, s)
+        self.state, self.other, self.control = model.state(), model.state(), model.control()
+        # the box Newton looks for contact with a shape in: the collider's is moved along with its points
+        self.bounds = [
+            (a, a.numpy()) for a in (model.shape_collision_aabb_lower, model.shape_collision_aabb_upper)
+        ]
+        self.pin_targets = wp.zeros(len(self.pin_ids), dtype=wp.vec3)
+        self.pin_ids_wp = wp.array(self.pin_ids, dtype=wp.int32)
+        self.anchor_ids = wp.array(anchor_ids, dtype=wp.int32)
+        self.anchor_q = wp.array(model.body_q.numpy()[anchor_ids], dtype=wp.transform)
+        # the driven rows, as (their place among the frame's targets, their joint), and where their targets
+        # are among the joints' coordinates, set each frame as upstream's grasp does
+        self.drives = drives
+        if drives:
+            self.target_q = self.control.joint_target_q.numpy()
+            self.drive_q = model.joint_target_q_start.numpy()[[j for _, j in drives]]
+        # the bodies a hand holds: whether, by which point in the body's frame, and towards where
+        self.drag = tuple(wp.zeros(model.body_count, dtype=t) for t in (wp.int32, wp.vec3, wp.vec3))
+        # the points a hand holds: slots written in place, which the recorded step reads
+        self.grab = tuple(wp.zeros(GRAB_SLOTS, dtype=t) for t in (wp.int64, wp.vec3, float))
+        stitches, (self.att_rows, attachments), pressure = self.penalties(m, rest)
+        self.att_targets = attachments[1]
+        # the wind, written in place, and how much of its way to it a point goes in a step; without particles
+        # there is nothing it moves
+        self.wind = wp.zeros(1, dtype=wp.vec3)
+        self.pull = extra.wind_pull(s.get("wind_drag", 0.0), self.dt) if model.particle_count else 0.0
+        if model.particle_count:
+            self.solver.extra = Extra(model, stitches, attachments, pressure, self.grab)
+        self.frames = {}
+        pins0 = np.asarray(m["pins"], np.float32)[self.pin_rows]
+        att0 = np.asarray(m["attachments"], np.float32).reshape(-1, 3)[self.att_rows]
+        self.keep(0, body=body0, pins=pins0, att=att0, balls=balls0)
+        self.pin_targets.assign(pins0)
+        if len(self.att_rows):
+            self.att_targets.assign(att0)
+        self.record()
+        self.restore(0)
 
-        # the points the solver moves as particles: the cloth's, then the solids'
-        self.particle = particle = np.full(count, -1, np.int64)
+    def add_particles(self, builder, m, s, rest, radius):
+        """the points the solver moves as particles, and each point's particle or -1: the cloth's, then the
+        solids', group by group. A group is the solids of about one stiffness and density (node.scale_groups),
+        each an object of its own, which upstream scales on its own (NeDODeformable's scale_by "object")"""
+        count, zero, turn = len(self.pos0), wp.vec3(0.0), wp.quat_identity()
+        tris = np.asarray(m.get("triangles", ()), np.int64).reshape(-1, 3)
+        tets = np.asarray(m.get("tets", ()), np.int64).reshape(-1, 4)
+        particle = np.full(count, -1, np.int64)
+        group = np.asarray(m.get("groups", np.zeros(count)), np.int64)
         cloth_pts, solid_pts = np.unique(tris), np.unique(tets)
+        solid_pts = solid_pts[np.argsort(group[solid_pts], kind="stable")]
         particle[cloth_pts] = np.arange(len(cloth_pts))
         particle[solid_pts] = len(cloth_pts) + np.arange(len(solid_pts))
         if len(cloth_pts):
@@ -160,64 +386,177 @@ class Session:
                 edge_kd=0.0,
                 particle_radius=radius,
             )
-            self.vary_cloth(builder, m, rest, tris, cloth_pts, s)
+            self.vary_cloth(builder, m, rest, tris, cloth_pts, particle[tris])
         if len(solid_pts):
-            young = float(s["young_modulus"]) * self.per_tet(m, "tet_stiffness_scale", len(tets), 1.0)
+            young = float(s["young_modulus"]) * per_tet(m, "tet_stiffness_scale", len(tets), 1.0)
             nu = float(s["poisson_ratio"])
             mu, lam = young / (2 * (1 + nu)), young * nu / ((1 + nu) * (1 - 2 * nu))
+            lam = lam + mu if s["lame_shift"] else lam
             first = len(builder.particle_q)
-            builder.add_soft_mesh(
-                pos=zero,
-                rot=turn,
-                scale=1.0,
-                vel=zero,
-                vertices=rest[solid_pts],
-                indices=(particle[tets] - len(cloth_pts)).ravel(),
-                density=1.0,
-                k_mu=mu,
-                k_lambda=lam + mu if s["lame_shift"] else lam,
-                k_damp=0.0,
-                particle_radius=radius,
-            )
+            for g in np.unique(group[solid_pts]).tolist():
+                pts, own = solid_pts[group[solid_pts] == g], group[tets[:, 0]] == g
+                builder.add_soft_mesh(
+                    pos=zero,
+                    rot=turn,
+                    scale=1.0,
+                    vel=zero,
+                    vertices=rest[pts],
+                    indices=(particle[tets[own]] - particle[pts[0]]).ravel(),
+                    density=1.0,
+                    k_mu=mu[own],
+                    k_lambda=lam[own],
+                    k_damp=0.0,
+                    particle_radius=radius,
+                )
             a, b, c, d = rest[tets.T].astype(np.float64)
             volume = np.abs(np.einsum("ij,ij->i", np.cross(b - a, c - a), d - a)) / 6
-            density = self.per_tet(m, "tet_density", len(tets), float(s["tet_density"]))
+            density = per_tet(m, "tet_density", len(tets), float(s["tet_density"]))
             mass = np.bincount((particle[tets] - len(cloth_pts)).ravel(), np.repeat(volume * density / 4, 4))
             builder.particle_mass[first:] = mass.tolist()
         moved = np.flatnonzero(particle >= 0)
-        for name, values in (
-            ("particle_q", pos0),
-            ("particle_qd", vel0),
-        ):  # built at rest, started where it is
+        vel0 = np.asarray(m.get("velocity", np.zeros_like(self.pos0)), np.float32)
+        # built at rest, started where it is
+        for name, values in (("particle_q", self.pos0), ("particle_qd", vel0)):
             getattr(builder, name)[:] = [
                 tuple(v) for v in values[moved][np.argsort(particle[moved])].tolist()
             ]
-        pins = np.asarray(m["pin_ids"], np.int64)
-        self.pin_rows = np.flatnonzero(particle[pins] >= 0)  # pins on anything else are left out
-        self.pin_ids = particle[pins[self.pin_rows]]
-        for i in self.pin_ids.tolist():
-            builder.particle_flags[i] = int(builder.particle_flags[i]) & ~int(newton.ParticleFlags.ACTIVE)
-        # rigid bodies: a body per piece, its frame the world's at the start, its shape the piece's own mesh
+        return particle
+
+    def add_pieces(self, builder, m, linked, radius):
+        """a body per rigid piece, its frame the world's at the start, its shape the piece's own mesh, and its
+        start motion; how many. A piece in linked, pinned or on a joint to the world, is a link held by its
+        joints alone, as add_body's free joint would be a second joint"""
+        pos0, rigid, dt = self.pos0, self.rigid, self.dt
+        vel0 = np.asarray(m.get("velocity", np.zeros_like(pos0)), np.float32)
         faces = np.asarray(m.get("rigid_faces", ()), np.int64).reshape(-1, 3)
-        body_count = int(rigid.max()) + 1 if count else 0
-        local = np.full(count, -1, np.int64)
+        body_count = int(rigid.max()) + 1 if len(rigid) else 0
+        local = np.full(len(rigid), -1, np.int64)
+        spin0 = np.asarray(m["angular_velocity"], np.float64) if "angular_velocity" in m else None
+        not_rigid = 0  # pieces whose points' v is not a rigid motion
         for b in range(body_count):
             pts = np.flatnonzero(rigid == b)
             local[pts] = np.arange(len(pts))
             mesh = newton.Mesh(pos0[pts], local[faces[rigid[faces[:, 0]] == b]].ravel().astype(np.int32))
-            body = builder.add_body(xform=wp.transform(zero, turn))
-            shape = builder.add_shape_mesh(
-                body, mesh=mesh, cfg=material(0.0, 0.0, m["rigid_friction"][b], m["rigid_density"][b])
-            )
-            # a contact as stiff as a step resolves, whatever the body weighs: its mass on a spring of period
-            # 2 pi dt against the ground, damped at DAMPING of critical. A fixed stiffness lets a heavy body sink
-            # and throws a light one off
+            body = (builder.add_link if b in linked else builder.add_body)(xform=at(np.zeros(3)))
+            cfg = material(0.0, 0.0, m["rigid_friction"][b], m["rigid_density"][b], radius)
+            shape = builder.add_shape_mesh(body, mesh=mesh, cfg=cfg)
+            # 2 m/dt^2: upstream's mean with the ground's small ke is about m/dt^2 a contact point, the mass
+            # on a spring of period 2 pi dt; two bodies meet the mean of their two. Undamped, as upstream's
             mass = builder.body_mass[body]
             builder.shape_material_ke[shape] = 2.0 * mass / (dt * dt)
-            builder.shape_material_kd[shape] = 4.0 * DAMPING * mass / dt
-            builder.body_qd[body] = (*vel0[pts].mean(0).tolist(), 0.0, 0.0, 0.0)
-        # what does not move by itself: the ground, and the collider, whose points are set step by step
-        static = material(s["body_contact_stiffness"], 0.0, s["friction"])
+            spin = None if spin0 is None else spin0[pts].mean(0)
+            (v, w), off = rigid_motion(pos0[pts], vel0[pts], spin, builder.body_com[body])
+            builder.body_qd[body] = (*v.tolist(), *w.tolist())
+            not_rigid += off
+        if not_rigid:
+            self.notes.append(
+                f"The v of {not_rigid} rigid pieces' points is not the motion of a rigid piece: each starts "
+                "with the motion closest to it."
+            )
+        return body_count
+
+    def add_anchors(self, builder, held, balls0):
+        """an anchor per piece the points held are on, after the pieces: a kinematic body, which the solver
+        does not move, put where the targets of those points take it step by step (balls0 at the start). Its
+        frame is the world's at the start. The points of a piece are one joint to its anchor, the parent a
+        kinematic body has to be, of the kind where they lie (joint_kind), its frames at the means of the
+        targets and of the points. The anchor's free joint and the piece's joint are an articulation, as
+        add_body's. Per anchor: its rows among held and whether its pins turn it, not at one point; and the
+        anchors' bodies"""
+        on, anchors, ids = self.rigid[held], [], []
+        for b in sorted(set(on.tolist())):
+            a = builder.add_link(xform=at(np.zeros(3)), is_kinematic=True)
+            p, c = balls0[on == b].astype(np.float64), self.pos0[held[on == b]].astype(np.float64)
+            kind, axis = joint_kind((c, p), np.abs(np.concatenate([p, c, self.pos0[self.rigid == b]])).max())
+            ends = {"parent_xform": at(p.mean(0)), "child_xform": at(c.mean(0))}
+            free = builder.add_joint_free(a)
+            if kind == "ball":
+                builder.add_joint_ball(a, b, **ends)
+            elif kind == "revolute":
+                builder.add_joint_revolute(a, b, axis=wp.vec3(*axis.tolist()), **ends)
+            else:
+                builder.add_joint_fixed(a, b, **ends)
+            builder.add_articulation([free, free + 1])
+            anchors.append((np.flatnonzero(on == b), kind != "ball"))
+            ids.append(a)
+        return anchors, np.asarray(ids, np.int64)
+
+    def add_rows(self, builder, m, stray):
+        """the constraint rows on the bodies, a point at its place in the body's frame: a stitch from a
+        particle to a body is an attachment to the body's point, which has no length upstream, and a distance
+        row (Glue, Struts) holds the particle where it starts; between two particles a distance row is
+        upstream's spring. Stitch, glue and strut rows between two pieces or on one are left out, with a
+        warning: pieces are joined by Joint rows and do not deform. The springs' lengths, and how many rows
+        were on points not simulated"""
+        pos0, rigid, particle = self.pos0, self.rigid, self.particle
+
+        def attach(p, body, point, ke):
+            builder.add_attachment_particle_body(
+                int(particle[p]), int(body), body_point=wp.vec3(*point.tolist()), stiffness=float(ke)
+            )
+
+        # stitch, glue and strut rows between two pieces, on one, on no point; stitches to a place not of one
+        between = same = astray = loose = 0
+        rows = np.asarray(m.get("stitches", ()), np.int64).reshape(-1, 3)
+        for (i, j, k), r, ke in zip(rows.tolist(), m.get("stitch_ratios", ()), m.get("stitch_stiffness", ())):
+            on = pos0[j] + r * (pos0[k] - pos0[j])  # the place i is stitched to
+            a, b = rigid[i], rigid[j] if r == 0 or rigid[j] == rigid[k] else -1
+            if stray[i] or stray[j] or (r != 0 and stray[k]):
+                astray += 1
+            elif a >= 0 and b >= 0:
+                between += a != b
+                same += a == b
+            elif b >= 0 and particle[i] >= 0:
+                attach(i, b, on, ke)
+            elif a >= 0 and r == 0 and particle[j] >= 0:
+                attach(j, a, pos0[i], ke)
+            elif a >= 0 or rigid[j] >= 0 or rigid[k] >= 0:  # a place between a piece and another point
+                loose += 1
+        pairs = np.asarray(m.get("distance_pairs", ()), np.int64).reshape(-1, 2)
+        glued, lengths = (
+            Counter(),
+            [],
+        )  # per particle and body, the stiffness of its rows; the springs' lengths
+        given = zip(pairs.tolist(), m.get("distance_stiffness", ()), m.get("distance_rest", ()))
+        for (i, j), ke, length in given:
+            a, b = rigid[i], rigid[j]
+            if stray[i] or stray[j]:
+                astray += 1
+            elif a >= 0 and b >= 0:
+                between += a != b
+                same += a == b
+            elif max(a, b) >= 0:
+                p, q = (i, j) if b >= 0 else (j, i)  # the particle, the body's point
+                glued[int(p), int(rigid[q])] += ke
+            else:  # between two particles: upstream's spring, undamped as extra.py's distance row
+                builder.add_spring(int(particle[i]), int(particle[j]), float(ke), 0.0, 0.0)
+                lengths.append(length)
+        if between:
+            self.notes.append(
+                f"{between} Stitch, Glue or Struts rows between two rigid pieces were left out. "
+                "Join rigid pieces with a NeDO Constraints Joint."
+            )
+        if same:
+            self.notes.append(
+                f"{same} Stitch, Glue or Struts rows have both ends on one rigid piece and were left out: "
+                "a rigid piece does not deform."
+            )
+        if loose:
+            self.notes.append(
+                f"{loose} nedo_stitch primitives with a rigid piece among their points tie to a place "
+                "between two points not of one rigid piece, and were left out."
+            )
+        # a distance row from a particle to a body holds the particle where it starts in the body's frame, its
+        # length not used: one attachment per particle and body, the stiffnesses of its rows added, as springs
+        # side by side
+        for (p, b), ke in glued.items():
+            attach(p, b, pos0[p], ke)
+        return lengths, astray
+
+    def add_static(self, builder, m, s, radius):
+        """what does not move by itself: the ground, and the collider, whose points are set step by step; the
+        collider's points at the start"""
+        static = material(s["body_contact_stiffness"], 0.0, s["friction"], 1000.0, radius)
         if s.get("ground") is not None:
             builder.add_ground_plane(height=float(s["ground"]), cfg=static)
         body0 = np.asarray(m["body"], np.float32).reshape(-1, 3)
@@ -225,8 +564,10 @@ class Session:
         if len(body0):
             self.collider = newton.Mesh(body0, np.asarray(m["body_faces"], np.int32).ravel())
             self.collider_shape = builder.add_shape_mesh(-1, mesh=self.collider, cfg=static)
-        builder.color()
-        self.model = model = builder.finalize()
+        return body0
+
+    def make_solver(self, model, s):
+        """SolverNeDO on the model, with its collision pipeline and the contact a particle meets on a shape"""
         model.soft_contact_ke, model.soft_contact_kd = float(s["body_contact_stiffness"]), 0.0
         model.soft_contact_mu = float(s["friction"])
         # the truncation lets nothing move further in a time step than a part of how far contact is looked for,
@@ -235,13 +576,14 @@ class Session:
         # cloth and solids against shapes: their edges and faces too, not their points alone, or a box's edge
         # comes through between the points of a coarse cloth; and the truncation that keeps them outside
         pipeline, whole = None, model.particle_count > 0 and model.shape_count > 0
+        self.most = wp.zeros(2, dtype=wp.int32)  # the most contacts a step of the frame found (left_out)
         if model.shape_count:
             pipeline = newton.CollisionPipeline(
                 model,
                 soft_contact_gap=reach,
                 enable_rigid_soft_full_surface_contact=whole,
             )
-        self.solver = Solver(
+        solver = Solver(
             model,
             iterations=int(s["iterations"]),
             initialization=INITIALIZATION[s["initialization"]],
@@ -255,56 +597,144 @@ class Session:
             particle_edge_parallel_epsilon=float(s["edge_eps"]),
             rigid_soft_enable_dat=whole,
             collision_pipeline=pipeline,
+            # Joint Stiffness, of every joint's position and of its turn alike, as upstream's defaults are
+            rigid_joint_linear_ke=float(s["joint_stiffness"]),
+            rigid_joint_angular_ke=float(s["joint_stiffness"]),
+            # Joint Damping, both alike as well: upstream's 0 by default, N s/m and N m s per radian
+            rigid_joint_linear_kd=float(s["joint_damping"]),
+            rigid_joint_angular_kd=float(s["joint_damping"]),
+            # the networks in IEEE float32, which upstream checks them against on the first step: its TF32
+            # default can fail that on finite but very uneven forces. Not compiled: 8 to 10 s more a start
+            precision="fp32",
             compile=False,
         )
         # a particle on a shape: the Collider Stiffness, on a body as on the collider, and undamped. One that
         # grows with the body's mass throws cloth off a heavy body; the truncation keeps the two apart
         ke = np.full(max(model.shape_count, 1), model.soft_contact_ke, np.float32)
-        self.solver.particle_shape = (wp.array(ke, dtype=float), wp.zeros(len(ke), dtype=float))
-        self.state, self.other, self.control = model.state(), model.state(), model.control()
-        # the box Newton looks for contact with a shape in: the collider's is moved along with its points
-        self.bounds = [
-            (a, a.numpy()) for a in (model.shape_collision_aabb_lower, model.shape_collision_aabb_upper)
-        ]
-        self.pin_targets = wp.zeros(len(self.pin_ids), dtype=wp.vec3)
-        self.pin_ids_wp = wp.array(self.pin_ids, dtype=wp.int32)
-        if model.particle_count:
-            self.solver.extra = self.penalties(m, s, rest)
-        self.frames = {}
-        pins0 = np.asarray(m["pins"], np.float32)[self.pin_rows]
-        att0 = np.asarray(m["attachments"], np.float32).reshape(-1, 3)[self.att_rows]
-        self.keep(0, body=body0, pins=pins0, att=att0)
-        self.pin_targets.assign(pins0)
-        if len(self.att_rows):
-            self.att_targets.assign(att0)
-        # a step from Python is some two hundred GPU calls: recorded once as a CUDA graph and played back, as
-        # upstream's examples do. The step before it compiles and allocates, which a recording cannot
+        solver.particle_shape = (wp.array(ke, dtype=float), wp.zeros(len(ke), dtype=float))
+        return solver
+
+    def record(self):
+        """a step from Python is some two hundred GPU calls: recorded once as a CUDA graph and played back, as
+        upstream's examples do. The step before it compiles and allocates, which a recording cannot"""
         self.step()
         with wp.ScopedCapture() as capture:
             self.step()
         self.graph = capture.graph
-        self.restore(0)
 
     def step(self):
-        """one time step, from the pin targets, the attachment targets and the collider's points as they are"""
+        """one time step, from the pin targets, the anchors' poses, the attachment targets and the collider's
+        points as they are"""
         if len(self.pin_ids):
             inputs = [self.pin_ids_wp, self.pin_targets, self.state.particle_q, self.state.particle_qd]
             wp.launch(_place, len(self.pin_ids), inputs)
+        if len(self.anchors):
+            wp.launch(_carry, len(self.anchors), [self.anchor_ids, self.anchor_q, self.state.body_q])
         if self.collider is not None:
             self.collider.mesh.refit()
         self.state.clear_forces()
+        if self.pull:
+            m, st = self.model, self.state
+            inputs = [self.wind, self.pull, self.dt, m.gravity, m.particle_mass, st.particle_qd]
+            wp.launch(_wind, m.particle_count, [*inputs, st.particle_f])
+        if self.model.body_count:
+            m, st = self.model, self.state
+            inputs = [*self.drag, st.body_q, st.body_qd, m.body_com, m.body_mass, m.body_inv_inertia]
+            wp.launch(_drag, m.body_count, [*inputs, st.body_f])
         self.solver.step(self.state, self.other, self.control, None, self.dt)
+        if self.solver.contacts is not None:
+            found = self.solver.contacts
+            wp.launch(_most, 1, [found.rigid_contact_count, found.soft_contact_count, self.most])
         self.state.assign(self.other)  # back into the arrays the recording reads
 
-    @staticmethod
-    def per_tet(m, name, count, default):
-        return np.asarray(m[name], np.float64) if name in m else np.full(count, default)
+    def joint_rows(self, m):
+        """the Joint rows that can be made, as (row, child, parent, pivot): the piece all the row's points are
+        on, the piece of its target point or the world (-1), the mean of its points. The others are left out,
+        with a warning"""
+        rigid = self.rigid
+        counts = np.asarray(m.get("joint_counts", ()), np.int64)
+        pts = np.split(np.asarray(m.get("joint_points", ()), np.int64), np.cumsum(counts)[:-1])
+        target = np.asarray(m.get("joint_target", ()), np.int64)
+        joined, loose, alone = [], 0, 0
+        for row, (own, to) in enumerate(zip(pts, target.tolist())):
+            child = np.unique(rigid[own]) if len(own) else np.array([-1])
+            parent = rigid[to] if to >= 0 else -1
+            if len(child) != 1 or child[0] < 0:
+                loose += 1
+            elif to >= 0 and (parent < 0 or parent == child[0]):
+                alone += 1
+            else:
+                joined.append((row, int(child[0]), int(parent), self.pos0[own].astype(np.float64).mean(0)))
+        if loose:
+            self.notes.append(
+                f"{loose} Joint rows are not on the points of one rigid piece and were left out."
+            )
+        if alone:
+            self.notes.append(
+                f"{alone} Joint rows have a target point not on another rigid piece and were left out."
+            )
+        return joined
 
-    def vary_cloth(self, builder, m, rest, tris, pts, s):
-        """the cloth's density, stiffness and bend per point, where they came along"""
+    def add_joints(self, builder, m, joined, at):
+        """a joint per Joint row, the parent the target's piece or the world, the child the row's piece, the
+        frames at its pivot: the two coincide at the start. A distance holds the pivot and its anchor on the
+        target's piece at the length they start at, or between the limits. A joint to the world is an
+        articulation of its own, as add_body's free joint is, so that joints between pieces may have its piece
+        as a child. The driven rows, as (their place among the frame's targets, their joint)"""
+        kind = np.asarray(m.get("joint_type", ()), np.int64)
+        axis = np.asarray(m.get("joint_axis", ()), np.float64).reshape(-1, 3)
+        limited, limits = np.asarray(m.get("joint_limit", ()), bool), np.asarray(m.get("joint_limits", ()))
+        driven, gains = np.asarray(m.get("joint_drive", ()), bool), np.asarray(m.get("joint_gains", ()))
+        collide = np.asarray(m.get("joint_collide", ()), bool)
+        anchor = np.asarray(m.get("joint_anchor", ()), np.float64).reshape(-1, 3)
+        slot = np.cumsum(driven) - 1  # a driven row's place among the frame's targets
+        drives, unused, flat = [], 0, 0
+        for row, child, parent, pivot in joined:
+            name = JOINTS[kind[row]]
+            ends = {"parent_xform": at(pivot), "child_xform": at(pivot)}
+            if parent >= 0:  # against the world it would filter the ground and the collider
+                ends["collision_filter_parent"] = not collide[row]
+            extra, moves = {}, name in ("hinge", "slider")
+            if limited[row] and moves:
+                extra.update(limit_lower=float(limits[row, 0]), limit_upper=float(limits[row, 1]))
+            if driven[row] and moves:
+                extra.update(target_ke=float(gains[row, 0]), target_kd=float(gains[row, 1]))
+            unused += bool(limited[row] and name in ("ball", "weld")) + bool(driven[row] and not moves)
+            if moves:
+                length = np.linalg.norm(axis[row])
+                if length < 1e-9:
+                    flat += 1
+                    continue
+                add = builder.add_joint_revolute if name == "hinge" else builder.add_joint_prismatic
+                j = add(parent, child, axis=wp.vec3(*(axis[row] / length).tolist()), **ends, **extra)
+                if driven[row]:
+                    drives.append((int(slot[row]), j))
+            elif name == "ball":
+                j = builder.add_joint_ball(parent, child, **ends)
+            elif name == "weld":
+                j = builder.add_joint_fixed(parent, child, **ends)
+            else:
+                far = anchor[row] if parent >= 0 else pivot
+                d = float(np.linalg.norm(pivot - far))
+                lo, hi = (float(limits[row, 0]), float(limits[row, 1])) if limited[row] else (d, d)
+                ends["parent_xform"] = at(far)
+                j = builder.add_joint_distance(parent, child, **ends, min_distance=lo, max_distance=hi)
+            if parent < 0:
+                builder.add_articulation([j])
+        if flat:
+            self.notes.append(f"{flat} Hinge or Slider Joint rows have no axis and were left out.")
+        if unused:  # only rows a wrangle set get here: the node sets neither on them
+            self.notes.append(
+                f"{unused} limits or drives were not used: a Ball or a Weld joint takes neither, a Distance "
+                "joint no drive."
+            )
+        return drives
+
+    def vary_cloth(self, builder, m, rest, tris, pts, ids):
+        """the cloth's density, stiffness and bend per point, where they came along; ids its triangles'
+        particles"""
         a, b, c = rest[tris.T].astype(np.float64)
         area = np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2
-        ids = self.particle[tris]
         if "cloth_density" in m:
             density = np.asarray(m["cloth_density"], np.float64)[pts]
             builder.particle_mass[:] = (density * np.bincount(ids.ravel(), np.repeat(area / 3, 3))).tolist()
@@ -321,8 +751,10 @@ class Session:
                 for k, old in zip(scale[edges].mean(1).tolist(), builder.edge_bending_properties)
             ]
 
-    def penalties(self, m, s, rest):
-        """what extra.py adds, on the particles: rows on anything else are left out"""
+    def penalties(self, m, rest):
+        """what extra.py adds, on the particles, rows on anything else left out: the stitches; the rows of
+        attachment_ids with a stiffness, as upstream takes them, and their attachments; the pressure or
+        None"""
         particle = self.particle
 
         def rows(name, width):
@@ -338,21 +770,13 @@ class Session:
         stitches = (wp.array(seams, dtype=wp.int64), f("stitch_ratios", keep), f("stitch_stiffness", keep))
         att, keep = rows("attachment_ids", 1)
         k = np.asarray(m["attachment_stiffness"], np.float32)[keep]
-        self.att_rows = keep[k > 0]  # as upstream: attachments only with a stiffness
-        self.att_targets = wp.zeros(len(self.att_rows), dtype=wp.vec3)
+        att_rows = keep[k > 0]
         attachments = (
             wp.array(att[k > 0, 0], dtype=wp.int64),
-            self.att_targets,
+            wp.zeros(len(att_rows), dtype=wp.vec3),  # the targets, set step by step
             wp.array(k[k > 0], dtype=float),
         )
-        distance = pressure = None
-        pairs, keep = rows("distance_pairs", 2)
-        if len(pairs):
-            distance = (
-                wp.array(pairs, dtype=wp.int64),
-                f("distance_rest", keep),
-                f("distance_stiffness", keep),
-            )
+        pressure = None
         surface, keep = rows("pressure_triangles", 3)
         if len(surface):
             group = wp.array(np.asarray(m["pressure_group"], np.int64)[keep], dtype=wp.int64)
@@ -366,18 +790,7 @@ class Session:
             )
             target = wp.array(volume.numpy() * scale, dtype=float)
             pressure = (triangles, group, target, f("pressure_stiffness", slice(None)))
-        self.grab = (
-            wp.zeros(GRAB_SLOTS, dtype=wp.int64),
-            wp.zeros(GRAB_SLOTS, dtype=wp.vec3),
-            wp.zeros(GRAB_SLOTS, dtype=float),
-        )
-        # Wind Drag, per second: the part of its way to the wind's velocity a point's velocity goes in a step
-        pull = 1.0 - math.exp(-s.get("wind_drag", 0.0) * self.dt)
-        self.wind = wp.zeros(1, dtype=wp.vec3)
-        wind = (self.wind, pull) if pull else None
-        return Extra(self.model, self.dt, stitches, attachments, distance, pressure, self.grab, wind)
-
-    att_rows = np.empty(0, np.int64)  # without particles there is nothing to attach
+        return stitches, (att_rows, attachments), pressure
 
     def keep(self, k, **f):
         st = self.state
@@ -406,6 +819,25 @@ class Session:
             pos[solid] = rotate(q[:, 3:], pos[solid]) + q[:, :3]
         return pos
 
+    def velocities(self, k):
+        """every point's velocity at frame k: the particles' own, a pinned one its target's over the frame,
+        and a body's point that of its body there, v + w x r about its center of mass"""
+        f, v = self.frames[k], np.zeros_like(self.pos0)
+        moved, solid = self.particle >= 0, self.rigid >= 0
+        if moved.any():
+            v[moved] = f["particle_qd"][self.particle[moved]]
+        if len(self.pin_rows) and k > 0:  # moved, not solved: at rest in the state
+            v[self.pins[self.pin_rows]] = (f["pins"] - self.frames[k - 1]["pins"]) / (self.dt * self.substeps)
+        if solid.any():
+            q, qd = f["body_q"][self.rigid[solid]], f["body_qd"][self.rigid[solid]]
+            r = rotate(q[:, 3:], self.pos0[solid] - self.com[self.rigid[solid]])  # from the center of mass
+            v[solid] = qd[:, :3] + np.cross(qd[:, 3:], r)
+        return v
+
+    def spins(self, k):
+        """each rigid piece's angular velocity at frame k, radians per second"""
+        return self.frames[k]["body_qd"][: self.body_count, 3:].copy()
+
     def hold(self, m):
         """the points a hand holds this frame: m["grab"] has ids, targets and stiffness, or is not there"""
         ids, targets, k = (
@@ -413,6 +845,8 @@ class Session:
             np.zeros((GRAB_SLOTS, 3), np.float32),
             np.zeros(GRAB_SLOTS, np.float32),
         )
+        local, to = (np.zeros((self.model.body_count, 3), np.float32) for _ in range(2))
+        held, on = np.empty(0, np.int64), np.empty(0, bool)
         grab = m.get("grab")
         if grab is not None and len(grab["ids"]):
             held = np.asarray(grab["ids"], np.int64)[:GRAB_SLOTS]
@@ -421,14 +855,77 @@ class Session:
                 raise ValueError("a held point is not a point of the simulation")
             ids[:n] = np.maximum(self.particle[held], 0)
             targets[:n] = np.asarray(grab["targets"], np.float32).reshape(-1, 3)[:n]
-            # a rigid body cannot be held yet: its points are no particles
-            k[:n] = np.where(self.particle[held] >= 0, np.asarray(grab["stiffness"], np.float32)[:n], 0.0)
-        for a, values in zip(self.grab, (ids, targets, k)):
+            stiffness = np.asarray(grab["stiffness"], np.float32)[:n]
+            k[:n] = np.where(self.particle[held] >= 0, stiffness, 0.0)
+            # a held body: one spring, from the mean of its held points to the mean of their targets
+            on = (self.rigid[held] >= 0) & (stiffness > 0)
+            # a body's frame is the world's at the start
+            np.add.at(local, self.rigid[held[on]], self.pos0[held[on]])
+            np.add.at(to, self.rigid[held[on]], targets[:n][on])
+        if self.solver.extra is not None:
+            for a, values in zip(self.grab, (ids, targets, k)):
+                a.assign(values)
+        count = np.bincount(self.rigid[held[on]], minlength=self.model.body_count)[:, None]
+        mean = np.maximum(count, 1).astype(np.float32)
+        for a, values in zip(self.drag, ((count[:, 0] > 0).astype(np.int32), local / mean, to / mean)):
             a.assign(values)
 
+    def anchored(self, pins, att, prev):
+        """the targets of the points that hold pieces to their anchors: the hard pins on pieces, then the
+        attachments on them; prev where pins or att did not come"""
+        n, out = len(self.ball_rows), prev.copy()
+        if pins is not None:
+            out[:n] = np.asarray(pins, np.float32).reshape(-1, 3)[self.ball_rows]
+        if att is not None:
+            out[n:] = np.asarray(att, np.float32).reshape(-1, 3)[self.held_rows]
+        return out
+
+    def follow(self, to):
+        """the anchors where their pins' targets to take them: the rigid motion that carries the targets at
+        the start best onto them (Kabsch), or a move alone for pins at one point; and for how many anchors
+        that motion misses the targets: by more than 1% of their spread about their mean at the start, the
+        measure rigid_motion takes, and ON times their size, a float32 tolerance for pins at one point"""
+        start, poses, off = self.frames[0]["balls"], [], 0
+        for rows, turns in self.anchors:
+            a, c = start[rows], to[rows]
+            turn = np.eye(3)
+            if turns:
+                u, _, vt = np.linalg.svd((a - a.mean(0)).T @ (c - c.mean(0)))
+                turn = vt.T @ np.diag((1.0, 1.0, np.linalg.det(vt.T @ u.T))) @ u.T
+            q = tuple(wp.quat_from_matrix(wp.mat33(*turn.ravel().tolist())))
+            poses.append((*(c.mean(0) - turn @ a.mean(0)), *q))
+            r, d = (a - a.mean(0)).astype(np.float64), (c - c.mean(0)).astype(np.float64)
+            miss, spread = (np.sqrt((x * x).sum(1).mean()) for x in (d - r @ turn.T, r))
+            off += miss > 0.01 * spread + ON * np.abs(np.concatenate([a, c])).max()
+        self.anchor_q.assign(np.array(poses, np.float32))
+        return int(off)
+
     def advance(self, m):
+        """as step_to, and what Newton warned of on the way kept with the frame"""
+        notes = []
+        with noted(notes):
+            stepped = self.step_to(m, notes)
+        if stepped:
+            self.frames[int(m["frame"])]["info"]["warnings"] = self.notes + notes + self.left_out()
+        return stepped
+
+    def left_out(self):
+        """a warning for the contacts of the frame that found no room in Newton's buffers and were dropped.
+        Newton prints it from a kernel, which Python cannot catch; a step's count goes on past the room it has"""
+        found = self.solver.contacts
+        if found is None:
+            return []
+        (rigid, soft), lines = self.most.numpy(), []
+        if rigid > found.rigid_contact_max:
+            lines.append("Some contacts between rigid pieces found no room in Newton and were left out.")
+        if soft > found.soft_contact_max:
+            lines.append("Some contacts of cloth or solids found no room in Newton and were left out.")
+        return lines
+
+    def step_to(self, m, notes):
         """frame k from frame k-1 and the inputs at k, or the stored frame k when no inputs come along. With "from"
-        the frame to go on from is named: k itself, while a brush holds on at a frame that does not move"""
+        the frame to go on from is named: k itself, while a brush holds on at a frame that does not move. A
+        warning of the frame's to notes"""
         k = int(m["frame"])
         if "body" not in m:
             if k not in self.frames:
@@ -439,11 +936,12 @@ class Session:
             raise ValueError(f"frame {base} is not simulated")
         if self.live != base:
             self.restore(base)
-        prev = {n: self.frames[base][n] for n in ("body", "pins", "att")}
+        prev = {n: self.frames[base][n] for n in ("body", "pins", "att", "balls")}
         for j in [j for j in self.frames if j >= k]:
             del self.frames[j]
         body = np.asarray(m["body"], np.float32).reshape(-1, 3)
         pins = np.asarray(m["pins"], np.float32)[self.pin_rows] if "pins" in m else prev["pins"]
+        balls = self.anchored(m.get("pins"), m.get("attachments"), prev["balls"])
         att = prev["att"]
         if "attachments" in m:
             att = np.asarray(m["attachments"], np.float32).reshape(-1, 3)[self.att_rows]
@@ -455,9 +953,15 @@ class Session:
                 a.assign(values)
             # what rests on a moving collider is carried by friction, which needs its velocity
             self.collider.mesh.velocities.assign((body - prev["body"]) / (self.dt * self.substeps))
+        self.hold(m)
+        if self.drives and "joint_targets" in m:
+            given = np.asarray(m["joint_targets"], np.float32)
+            self.target_q[self.drive_q] = given[[i for i, _ in self.drives]]
+            self.control.joint_target_q.assign(self.target_q)
         if self.solver.extra is not None:
-            self.hold(m)
             self.wind.assign(np.asarray(m.get("wind", (0.0, 0.0, 0.0)), np.float32).reshape(1, 3))
+        self.most.zero_()
+        off = 0  # pieces whose pins the frame's targets do not carry as one
         for i in range(1, self.substeps + 1):
             if self.cancel.is_set():
                 raise self.Canceled(f"frame {k} was interrupted")
@@ -466,9 +970,16 @@ class Session:
                 self.collider.mesh.points.assign(prev["body"] + w * (body - prev["body"]))
             if len(self.pin_ids):
                 self.pin_targets.assign(prev["pins"] + w * (pins - prev["pins"]))
+            if len(self.anchors):  # a pinned piece's anchor goes with its pins
+                off = self.follow(prev["balls"] + w * (balls - prev["balls"]))
             if len(self.att_rows):
                 self.att_targets.assign(prev["att"] + w * (att - prev["att"]))
             wp.capture_launch(self.graph)
-        self.keep(k, body=body, pins=pins, att=att)
+        if off:
+            notes.append(
+                f"The Pin and Attach targets of {off} rigid pieces do not move as a rigid piece: each "
+                "follows the rigid motion closest to them."
+            )
+        self.keep(k, body=body, pins=pins, att=att, balls=balls)
         self.live = k
         return 1
