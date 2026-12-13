@@ -187,7 +187,7 @@ class Brush:
             if found is None:
                 self.show(None)
                 return False
-            center, ids, weights, left = found
+            center, ids, weights, more = found  # more: points in the radius past GRAB_SLOTS, not held
             pos = solver.points(geo)[ids]
             if not left or reason not in (hou.uiEventReason.Start, hou.uiEventReason.Picked):
                 self.show(pos, (0.2, 0.8, 1.0, 1.0))  # what a click here would take hold of
@@ -199,7 +199,7 @@ class Brush:
                 "weights": weights,
                 "pos": pos.copy(),
             }
-            self.held["left"] = left
+            self.held["left"] = more
             hou.ui.addEventLoopCallback(self.tick)
             if not hou.playbar.isPlaying() and not self.at_end():
                 hou.playbar.play()
