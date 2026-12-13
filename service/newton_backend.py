@@ -332,8 +332,7 @@ class Session:
         self.drives = drives
         if drives:
             self.target_q = self.control.joint_target_q.numpy()
-            self.drive_q = model.joint_target_q_start.numpy()[[j for _, j, _ in drives]]
-            self.drive_from = np.array([s for _, _, s in drives], np.float32)
+            self.drive_q = model.joint_target_q_start.numpy()[[j for _, j in drives]]
         self.enabled = model.joint_enabled.numpy() if model.joint_count else None
         # the bodies a hand holds: whether, by which point in the body's frame, and towards where
         self.drag = tuple(wp.zeros(model.body_count, dtype=t) for t in (wp.int32, wp.vec3, wp.vec3))
@@ -671,8 +670,9 @@ class Session:
             self.notes.append(f"{loose} Joint rows have a point not on a rigid piece and were left out.")
         if same:
             self.notes.append(
-                f"{same} Joint rows have Piece A and Piece B on one rigid piece and were left out. Pieces of "
-                "one name are one piece wherever they lie, also from two merged streams."
+                f"{same} Joint rows have Piece A and Piece B on one rigid piece and were left out. "
+                "The points of one nedo_piece id are one piece wherever they lie: "
+                "copies made after a NeDO Rigid share it."
             )
         if flat:
             self.notes.append(f"{flat} Hinge or Slider Joint rows have no axis and were left out.")
@@ -683,18 +683,16 @@ class Session:
         the world's at the start, so a joint's frames are its anchor in both: Ball, Hinge and Slider at the
         row's anchor, a Weld at the child's center of mass, a Distance from the anchor on A to anchor2 on B or
         in the world, as long as they are apart at the start or between the limits. The start pose is Newton's
-        0 and the row's start value its angle or position from the user's zero, so limits and drive targets
-        less the start value. A joint to the world keeps the ground and the collider: it filters nothing,
-        whatever Collide is. It is an articulation of its own, as add_body's free joint is, so that joints
-        between pieces may have its piece as a child. The driven rows, as (their place among the frame's
-        targets, their joint, their start value)"""
+        0, from which the row's limits and drive target count as they are. A joint to the world keeps the
+        ground and the collider: it filters nothing, whatever Collide is. It is an articulation of its own, as
+        add_body's free joint is, so that joints between pieces may have its piece as a child. The driven
+        rows, as (their place among the frame's targets, their joint)"""
         kind = np.asarray(m.get("joint_type", ()), np.int64)
         axis = np.asarray(m.get("joint_axis", ()), np.float64).reshape(-1, 3)
         limited, limits = np.asarray(m.get("joint_limit", ()), bool), np.asarray(m.get("joint_limits", ()))
         driven, gains = np.asarray(m.get("joint_drive", ()), bool), np.asarray(m.get("joint_gains", ()))
         collide = np.asarray(m.get("joint_collide", ()), bool)
         enabled = np.asarray(m.get("joint_enabled", np.ones(len(kind))), bool)
-        start = np.asarray(m.get("joint_start", np.zeros(len(kind))), np.float64)
         anchor = np.asarray(m.get("joint_anchor", ()), np.float64).reshape(-1, 3)
         anchor2 = np.asarray(m.get("joint_anchor2", np.zeros((len(kind), 3))), np.float64).reshape(-1, 3)
         stop = float(m["settings"]["joint_stiffness"])  # a limit's stop, as hard as the joint itself
@@ -706,7 +704,7 @@ class Session:
             ends.update(collision_filter_parent=parent >= 0 and not collide[row], enabled=bool(enabled[row]))
             extra, moves = {}, name in ("hinge", "slider")
             if limited[row] and moves:
-                lo, hi = limits[row] - start[row]
+                lo, hi = limits[row]
                 extra.update(limit_lower=float(lo), limit_upper=float(hi), limit_ke=stop)
             if driven[row] and moves:
                 extra.update(target_ke=float(gains[row, 0]), target_kd=float(gains[row, 1]))
@@ -716,7 +714,7 @@ class Session:
                 unit = axis[row] / np.linalg.norm(axis[row])
                 j = add(parent, child, axis=wp.vec3(*unit.tolist()), **ends, **extra)
                 if driven[row]:
-                    drives.append((int(slot[row]), j, float(start[row])))
+                    drives.append((int(slot[row]), j))
             elif name == "ball":
                 j = builder.add_joint_ball(parent, child, **ends)
             elif name == "weld":
@@ -965,7 +963,7 @@ class Session:
         self.hold(m)
         if self.drives and "joint_targets" in m:
             given = np.asarray(m["joint_targets"], np.float32)
-            self.target_q[self.drive_q] = given[[i for i, _, _ in self.drives]] - self.drive_from
+            self.target_q[self.drive_q] = given[[i for i, _ in self.drives]]
             self.control.joint_target_q.assign(self.target_q)
         if len(self.joint_of) and "joint_enabled" in m:  # read live by the recorded step
             on = np.asarray(m["joint_enabled"], bool)[self.joint_of[:, 0]]

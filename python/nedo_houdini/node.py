@@ -203,14 +203,23 @@ def show_backend(asset, used):
 
 
 def piece_names(geo):
-    """NeDO Rigid's nedo_piece per point, empty where pieces are by connectivity; None without it"""
+    """NeDO Rigid's nedo_piece per point, the id of its piece; empty strings without it"""
     a = geo.findPointAttrib("nedo_piece")
     if a is None or a.dataType() != hou.attribData.String or a.size() != 1:
-        return None
-    return np.array(geo.pointStringAttribValues("nedo_piece"))
+        return np.full(geo.pointCount(), "", str)
+    return np.array(geo.pointStringAttribValues("nedo_piece"), str)
 
 
-def rigid_bodies(marked, tris, tets, values, names=None):
+def piece_numbers(marked, names):
+    """each marked point's piece numbered by its nedo_piece, -1 elsewhere and where it has none: NeDO Rigid
+    names every piece, nothing here finds pieces again"""
+    piece = np.full(len(marked), -1, np.int64)
+    named = marked & (names != "")
+    piece[named] = np.unique(names[named], return_inverse=True)[1].reshape(-1)
+    return piece
+
+
+def rigid_bodies(marked, tris, tets, values, names):
     """the triangles left as cloth, what the service takes of the rigid pieces: each point's body or -1, the
     bodies' triangles, and per body the mean of each of values, per point, over its points; and a warning
     for faces left out and for pieces that are not closed"""
@@ -218,13 +227,8 @@ def rigid_bodies(marked, tris, tets, values, names=None):
     marked[tets] = False  # a tetrahedron's points are a solid's
     on = marked[tris]
     faces = tris[on.all(1)]
-    # a piece is the points of one name, wherever they are, else the points connected by faces
-    piece = np.full(len(marked), -1, np.int64)
-    piece[faces] = pieces(faces, len(marked))[:, None]
-    if names is not None:
-        named = (piece >= 0) & (names != "")
-        piece[named] = len(marked) + np.unique(names[named], return_inverse=True)[1].reshape(-1)
-    across = (piece[faces] != piece[faces[:, :1]]).any(1)  # on the points of two names
+    piece = piece_numbers(marked, names)  # a piece is the points of one id, wherever they are
+    across = (piece[faces] != piece[faces[:, :1]]).any(1)  # on the points of two ids
     faces = faces[~across]
     piece = np.unique(piece[faces[:, 0]], return_inverse=True)[1].reshape(-1)
     body = np.full(len(marked), -1, np.int64)
@@ -555,7 +559,6 @@ def joints(geo, pos):
         "joint_axis": pick["axis"].astype(np.float32).reshape(-1, 3),
         "joint_limit": pick["limit"].astype(np.int32).reshape(-1),
         "joint_limits": limits.astype(np.float32),
-        "joint_start": (pick["start"].reshape(-1) * unit).astype(np.float32),
         "joint_drive": drive,
         "joint_gains": np.stack([pick["drive_stiffness"], pick["drive_damping"]], -1).reshape(-1, 2),
         "joint_collide": pick["collide"].astype(np.int32).reshape(-1),
@@ -801,8 +804,15 @@ def session(sop, asset, start):
         for name, value in unset.items():  # per point; 0 is not set, as for the cloth's
             a = attrib(cloth0, "point", name, 1)
             extra[name] = np.full(len(pos0), value, np.float32) if a is None else np.where(a > 0, a, value)
+        names = piece_names(cloth0)
+        bare = int((marked & (names == "")).sum())
+        if bare:
+            raise hou.NodeError(
+                f"{bare} points marked rigid (nedo_rigid) have no nedo_piece, the id of their piece. "
+                "A NeDO Rigid writes both: put them through one."
+            )
         extra["nedo_rigid"] = marked
-        extra["nedo_piece"] = piece_names(cloth0)
+        extra["nedo_piece"] = names
         extra["angular_velocity"] = attrib(cloth0, "point", "w", 3)  # a piece's spin, as RBD pieces have it
     wired = asset.input(1) is not None
     cons0 = sop.inputs()[3].geometry() if wired else hou.Geometry()  # also a Time Shift; none is no rows
