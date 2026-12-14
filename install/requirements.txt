@@ -6,6 +6,9 @@ numpy==2.5.5
 scipy==1.18.1
 PyYAML==6.0.4
 trimesh==5.2.2
+# the Newton backend: Newton, and its NeDO solver from the branch of newton-physics/newton-neural#8, at one commit
+newton==1.8.0
+newton-neural @ https://github.com/AnkaChan/newton-neural/archive/50c765fa84be43741f3a1cca2333bf7c41b7ae2c.zip
 filelock==4.3.3
 fsspec==2026.9.0
 Jinja2==3.1.6
