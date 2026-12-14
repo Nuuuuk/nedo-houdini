@@ -24,7 +24,7 @@ NEDO = os.path.join(DEPS, "nedo")
 NEDO_STATE = os.path.join(DEPS, "nedo_commit.txt")
 
 # upstream, pinned and used as it is
-NEDO_COMMIT = "50b39c715a5ccbe2599a58eaea6a425e58de780c"
+NEDO_COMMIT = "7fdfb8c074c44d8257089f992e37cb431ed58933"
 NEDO_URL = f"https://github.com/zhojyu/nedo/archive/{NEDO_COMMIT}.zip"
 NEDO_FILES = ("nedo", "config.yaml", os.path.join("checkpoints", "2026-12-05.pt"), "LICENSE")
 NEDO_IMPORTS = (

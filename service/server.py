@@ -19,6 +19,8 @@ from nedo_houdini import wire  # noqa: E402
 
 # cuBLAS reads it when torch first uses it; deterministic sessions need it
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+# Triton, which compiles NeDO in Newton's network, warns while it is unset; 1 is what its 3.9 does unset
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 SERVICE_NAME = "nedo_houdini"
 DEFAULT_CHECKPOINT = "2026-12-05.pt"  # in upstream's checkpoints folder
@@ -332,8 +334,11 @@ class Session:
         if self.compute_energy:
             info["energy"] = terms
         solved = body if self.joint is None else self.joint.positions.clone()
-        self.keep(k, pos=st.positions, vel=st.velocity, hist=st.history, body=body, pins=pins, att=att)
-        self.frames[k].update(prev=st.previous_velocity.cpu(), solved=solved.cpu(), info=info)
+        # Body Motion's CUDA graph keeps velocity and history in its own state and leaves ours as it began
+        src = getattr(self.joint, "_graph", None)
+        src = st if src is None else src.state
+        self.keep(k, pos=st.positions, vel=src.velocity, hist=src.history, body=body, pins=pins, att=att)
+        self.frames[k].update(prev=src.previous_velocity.cpu(), solved=solved.cpu(), info=info)
         self.live = k
         return 1
 
@@ -374,6 +379,7 @@ class Service:
 
         # the CUDA graph rebuilds the stitch energy by this name: ours, with its stiffness per row
         nedo.solver.graph.StitchEnergy = extra.StitchRows
+        nedo.solver.joint_body.StitchEnergy = extra.StitchRows  # and Body Motion's own graph
         # every Warp module with a NeDO kernel in it; module="unique" kernels each have their own
         found = [mod for name, mod in list(sys.modules.items()) if name.startswith("nedo.")] + [extra]
         kernels = [v for mod in found for v in vars(mod).values() if isinstance(v, wp.Kernel)]

@@ -572,9 +572,11 @@ class Session:
         # the truncation lets nothing move further in a time step than a part of how far contact is looked for,
         # so that is the Query Radius, as it is for the other backend, and not the contact distance
         margin, reach = float(s["cloth_contact_radius"]), float(s["query_radius"])
-        # cloth and solids against shapes: their edges and faces too, not their points alone, or a box's edge
-        # comes through between the points of a coarse cloth; and the truncation that keeps them outside
-        pipeline, whole = None, model.particle_count > 0 and model.shape_count > 0
+        # Full Surface Contact: cloth and solids meet shapes with their edges and faces too, not their points
+        # alone, or a box's edge comes through between the points of a coarse cloth; and the truncation that
+        # keeps them outside. Off as in upstream's examples: against a mesh it takes most of a step
+        whole = bool(s["full_surface"]) and model.particle_count > 0 and model.shape_count > 0
+        pipeline = None
         self.most = wp.zeros(2, dtype=wp.int32)  # the most contacts a step of the frame found (left_out)
         if model.shape_count:
             pipeline = newton.CollisionPipeline(
@@ -603,9 +605,11 @@ class Session:
             rigid_joint_linear_kd=float(s["joint_damping"]),
             rigid_joint_angular_kd=float(s["joint_damping"]),
             # the networks in IEEE float32, which upstream checks them against on the first step: its TF32
-            # default can fail that on finite but very uneven forces. Not compiled: 8 to 10 s more a start
+            # default fails that on pins and penalties (0.0506 against 2e-2); it costs a twentieth to an
+            # eighth more a frame here.
+            # Compile Network: compiled, as upstream runs it, a fifth less of a frame, seconds more a start
             precision="fp32",
-            compile=False,
+            compile=bool(s["compile_network"]),
         )
         # a particle on a shape: the Collider Stiffness, on a body as on the collider, and undamped. One that
         # grows with the body's mass throws cloth off a heavy body; the truncation keeps the two apart

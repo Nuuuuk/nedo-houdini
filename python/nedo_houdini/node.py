@@ -35,6 +35,7 @@ PARMS += (
 PARMS += ("backend",)  # a menu: nedo is upstream's solver, newton its solver in Newton, auto one of the two
 TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "cuda_graph")
 TOGGLES += ("compute_energy", "deterministic")
+TOGGLES += ("full_surface", "compile_network")  # NeDO in Newton's own
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
 # what cloth and solids are made of is set before the Solver, by NeDO Cloth and NeDO Solid, as attributes. These
 # are upstream's own values, for what came without: the attributes are read against them
