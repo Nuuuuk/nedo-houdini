@@ -591,6 +591,8 @@ class Session:
             friction_epsilon=float(s["friction_eps"]),
             dat_conservative_bound_relaxation=float(s["dat_gamma"]),
             particle_enable_self_contact=model.particle_count > 0,
+            # Self Contact Detector: upstream's grid reads the triangles, so solids alone keep the BVH
+            particle_self_contact_detector=s["self_contact_detector"] if model.tri_count else "bvh",
             particle_self_contact_margin=margin,
             particle_self_contact_gap=max(reach - margin, margin),
             particle_topological_contact_filter_threshold=int(s["filter_rings"]),

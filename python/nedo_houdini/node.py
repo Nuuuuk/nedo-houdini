@@ -29,6 +29,7 @@ PARMS += ("rest_exclusion_radius", "iterations", "edge_eps")
 PARMS += ("joint_stiffness",)  # NeDO in Newton's rigid_joint_linear_ke and rigid_joint_angular_ke
 PARMS += ("joint_damping",)  # and its rigid_joint_linear_kd and rigid_joint_angular_kd
 PARMS += ("initialization",)  # a menu, its token goes to the solver
+PARMS += ("self_contact_detector",)  # NeDO in Newton's menu, its token goes to the solver as well
 PARMS += (
     "checkpoint",
 )  # a file name in upstream's checkpoints folder or a path; empty is the service's default
