@@ -280,6 +280,9 @@ class Session:
         rest = np.asarray(m.get("rest", self.pos0), np.float32)
         radius = float(s["body_contact_radius"])
         builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, -float(s["gravity"]), 0.0))
+        # shapes look for each other within the Query Radius, as particles do: Newton's 0.1 m pairs up
+        # every piece of a small mechanism
+        builder.rigid_gap = float(s["query_radius"])
         self.particle = self.add_particles(builder, m, s, rest, radius)
         # a point in no face and no tetrahedron is not simulated: pins and rows on one are left out
         stray = (self.particle < 0) & (self.rigid < 0)
