@@ -270,8 +270,8 @@ def template():
         hou.parmTemplateType.Float,
         name="strength",
         label="Strength",
-        help="How hard the brush pulls cloth and solids. A rigid piece is pulled by a fixed spring, whatever "
-        "this is.",
+        help="How hard the brush pulls. On a rigid piece it is the pull for what the piece carries or drives: "
+        "more holds a heavy load closer to the pointer, less is gentler on what is stuck.",
         min_limit=1.0,
         max_limit=10000.0,
         default_value=1000.0,
