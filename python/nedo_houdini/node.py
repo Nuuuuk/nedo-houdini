@@ -935,9 +935,7 @@ def session(sop, asset, start):
         raise hou.NodeError("Body Motion needs a collider.")
     close(asset)
     c = service()
-    with hou.InterruptableOperation(
-        "NeDO", long_operation_name="Starting the NeDO service", open_interrupt_dialog=True
-    ) as op:
+    with operation("Starting the NeDO service") as op:
         c.ensure_running(
             on_wait=lambda health: op.updateLongProgress(
                 -1.0, "Loading the NeDO solver (minutes on the very first run)"
@@ -1043,11 +1041,79 @@ def frame_inputs(sop, asset, sess, j, start):
     return msg
 
 
+def operation(name):
+    """a long NeDO operation with Houdini's progress window and Esc. Its progress updates run the UI's events,
+    and a click or a key in the middle of a cook (a node selected, a parameter changed) would run inside the
+    cook: Houdini may then never return from it, and Esc cannot end the operation. While it runs the mouse and
+    the keys reach only the windows it opened (its progress window) and Esc; the rest are held and given to
+    Houdini when it ends, a brush's release among them"""
+    op = hou.InterruptableOperation("NeDO", long_operation_name=name, open_interrupt_dialog=True)
+    if not hou.isUIAvailable():
+        return op
+    return Held(op)
+
+
+class Held:
+    def __init__(self, op):
+        self.op = op
+
+    def __enter__(self):
+        import shiboken6
+        from PySide6 import QtCore, QtWidgets
+
+        def key(obj):  # the Qt object itself: some of Houdini's widgets define == and so cannot be in a set
+            return shiboken6.getCppPointer(obj)[0]
+
+        app, E = QtWidgets.QApplication.instance(), QtCore.QEvent.Type
+        tops = app.topLevelWidgets()
+        before = {key(w) for w in tops}
+        handles = {key(h) for h in (w.windowHandle() for w in tops) if h is not None}
+        inputs = {
+            E.MouseButtonPress,
+            E.MouseButtonRelease,
+            E.MouseButtonDblClick,
+            E.MouseMove,
+            E.Wheel,
+            E.KeyPress,
+            E.KeyRelease,
+            E.ShortcutOverride,
+            E.ContextMenu,
+        }
+        held = self.held = []
+
+        class Hold(QtCore.QObject):
+            def eventFilter(self, obj, event):
+                if event.type() not in inputs:
+                    return False
+                if event.type() in (E.KeyPress, E.KeyRelease) and event.key() == QtCore.Qt.Key.Key_Escape:
+                    return False
+                if isinstance(obj, QtWidgets.QWidget):
+                    ours = key(obj.window()) in before
+                else:
+                    ours = key(obj) in handles
+                if ours and event.type() != E.MouseMove:
+                    held.append((obj, event.clone()))
+                return ours
+
+        self.app, self.hold = app, Hold()
+        app.installEventFilter(self.hold)
+        return self.op.__enter__()
+
+    def __exit__(self, *exc):
+        import shiboken6
+
+        self.app.removeEventFilter(self.hold)
+        try:
+            return self.op.__exit__(*exc)
+        finally:
+            for obj, event in self.held:  # after the cook, as if they came now
+                if shiboken6.isValid(obj):
+                    self.app.postEvent(obj, event)
+
+
 def simulate(sop, asset, sess, k, start, stay=False):
     c, first = service(), sess["last"] + 1
-    with hou.InterruptableOperation(
-        "NeDO", long_operation_name="Simulating NeDO cloth", open_interrupt_dialog=True
-    ) as op:
+    with operation("Simulating NeDO cloth") as op:
         for j in range(first, k + 1):
             progress = (j - first) / (k - first + 1), f"Simulating frame {start + j} of {start + k}"
             op.updateLongProgress(*progress)
