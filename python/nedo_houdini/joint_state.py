@@ -222,7 +222,7 @@ class JointState:
             first = np.array([p[0] if p else -1 for p in joint.prim_points(mesh)], np.int64)
             prim = np.where(first >= 0, body[np.maximum(first, 0)], -1)
             shown = joint.colored(mesh, body, np.ones((len(ids), 3)))
-            shown.addAttrib(hou.attribType.Prim, "Alpha", ALPHA)
+            joint.per_prim(shown, "Alpha", ALPHA)
             self.mesh = (key, mesh, body, ids, prim[prim >= 0], shown)
             self.edges = {}  # each outlined piece's own faces
         return self.mesh[1:]
