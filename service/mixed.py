@@ -55,8 +55,8 @@ def build(
     ).build(tet_material, config, filter_rings=filter_rings)
     if (cloth.vertex_mass[ids] > 0).any():
         raise ValueError(
-            "a point is used by both a polygon and a tetrahedron. Cloth and solids have to be separate pieces: "
-            "to join them, stitch or glue them with NeDO Constraints"
+            "a point is used by both a polygon and a tetrahedron. Cloth and soft bodies have to be separate "
+            "pieces: to join them, stitch or glue them with NeDO Constraints"
         )
 
     surface, surface_edges = ids[solid.faces], ids[solid.edges]

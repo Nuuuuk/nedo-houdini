@@ -38,8 +38,8 @@ TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "cuda_graph"
 TOGGLES += ("compute_energy", "deterministic")
 TOGGLES += ("full_surface", "compile_network")  # NeDO in Newton's own
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
-# what cloth and solids are made of is set before the Solver, by NeDO Cloth and NeDO Solid, as attributes. These
-# are upstream's own values, for what came without: the attributes are read against them
+# what cloth and solids are made of is set before the Solver, by NeDO Cloth and NeDO Softbody, as attributes.
+# These are upstream's own values, for what came without: the attributes are read against them
 MATERIAL = {"density": 0.2, "tet_density": 1000.0, "young_modulus": 1.0e5}
 KINDS = ("nedo_pin", "nedo_attach", "nedo_stitch", "nedo_distance", "nedo_pressure")  # all the Solver reads
 KINDS += ("nedo_joint",)
@@ -710,7 +710,7 @@ def unused(asset, sess, start):
     blown = any(wind_at(asset, start)) or any(p.isTimeDependent() for p in asset.parmTuple("wind"))
     if blown and not sess["particles"]:
         found.append(
-            "Built-in Wind moves cloth and solids, and there are only rigid pieces here: it does nothing."
+            "Built-in Wind moves cloth and soft bodies, and there are only rigid pieces here: it does nothing."
         )
     return found
 
