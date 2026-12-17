@@ -605,6 +605,7 @@ def settings_at(asset, start, cloth0):
     s = {name: asset.parm(name).evalAtFrame(start) for name in PARMS}
     s["backend"] = backend(asset, cloth0)
     s.update({name: bool(asset.parm(name).evalAtFrame(start)) for name in TOGGLES})
+    s["deterministic"] &= asset.evalParm("backend") == "nedo"  # of the menu alone: off on Automatic
     for name in OPTIONAL:
         on = asset.parm("use_" + name).evalAtFrame(start)
         s[name] = asset.parmTuple(name).evalAtFrame(start) if on else None
