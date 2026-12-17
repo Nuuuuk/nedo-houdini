@@ -366,6 +366,13 @@ def chosen(asset):
     return -1
 
 
+def badge(asset):
+    """what the node says beside its name, as NeDO Constraints says its type: its joint's type, Multi with
+    more than one, nothing with none. The joints of the Joint Points input are not counted"""
+    count = asset.evalParm("joints")
+    return asset.evalParm("jointtype1").capitalize() if count == 1 else "Multi" * (count > 1)
+
+
 def flipped(asset):
     """each entry's Zero at Piece B, the hidden toggle F in the NeDO Joint state switches: a Hinge's range
     drawn from Piece B's arm, a Slider's as Piece B's travel. It changes the drawing alone"""

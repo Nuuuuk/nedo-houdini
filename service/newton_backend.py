@@ -947,7 +947,7 @@ class Session:
         if rigid > found.rigid_contact_max:
             lines.append("Some contacts between rigid pieces found no room in Newton and were left out.")
         if soft > found.soft_contact_max:
-            lines.append("Some contacts of cloth or solids found no room in Newton and were left out.")
+            lines.append("Some contacts of cloth or soft bodies found no room in Newton and were left out.")
         return lines
 
     def step_to(self, m, notes):

@@ -85,6 +85,7 @@ class JointState:
         self.tags = []  # each tag drawn: its entry from 1 and its box on the screen, x0, y0, x1, y1
         self.drag = None  # a handle being dragged: its name and the limits it started from
         self.undo = False  # whether a handle's undo block is open: begun, and not ended yet
+        self.stale = False  # whether a refresh waits for the call that changes parameters to end
         self.ghosted = []
         self.filled = True  # the pieces filled and Piece A and B glowing in their colors, which H switches
         face, line = hou.drawableGeometryType.Face, hou.drawableGeometryType.Line
@@ -137,7 +138,11 @@ class JointState:
         try:
             PENDING.pop(self.node.sessionId(), None)
             self.node.removeEventCallback((hou.nodeEventType.ParmTupleChanged,), self.changed)
-        except (hou.OperationFailed, hou.ObjectWasDeleted):
+        except (
+            hou.OperationFailed,
+            hou.ObjectWasDeleted,
+            AttributeError,
+        ):  # the last: entered without a node
             pass
         self.ghost(False)
         self.guide()
@@ -193,7 +198,18 @@ class JointState:
                 shown.set(1)
 
     def changed(self, **kwargs):
-        self.refresh()
+        """one refresh for all the parameters a call changes, once it ended: Fill from Input sets a
+        thousand, and while the list grows its new entries are not there yet"""
+        import hdefereval  # Houdini has it with a UI alone
+
+        if not self.stale:
+            self.stale = True
+            hdefereval.executeDeferred(self.fresh)
+
+    def fresh(self):
+        self.stale = False
+        if LIVE.get(self.viewer.name()) is self:
+            self.refresh()
 
     def current(self):
         return joint.chosen(self.node) + 1
