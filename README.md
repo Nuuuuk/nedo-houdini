@@ -1,8 +1,15 @@
 # NeDO Houdini
 
-A Houdini implementation for [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo).
+<table>
+<tr>
+<td width="73%">
 
-One SOP node. Cloth and a collider go in, and NeDO simulates the cloth on your GPU as the timeline plays.
+A set of Houdini vellum-like nodes that simulate cloth, soft bodies and rigid bodies together on your GPU as the timeline plays, with constraints and joints. They run on [NeDO](https://github.com/zhojyu/nedo) (Neural Deformable Optimizer), or on [NeDO in Newton](https://github.com/newton-physics/newton-neural) when the scene has rigid bodies.
+
+</td>
+<td width="27%"><img src="media/tab_menu.webp" width="100%"></td>
+</tr>
+</table>
 
 <table>
 <tr>
@@ -11,16 +18,151 @@ One SOP node. Cloth and a collider go in, and NeDO simulates the cloth on your G
 </tr>
 </table>
 
-## Demos
+<div><video src="https://github.com/user-attachments/assets/411ae0b5-e71c-4a1f-ae8d-070745f95fad"></video></div>
 
-Some of these example scenes are in `examples/demos.hip`.
+## Examples
 
+The scenes are in `examples/`: `bike.hip`, `clockwork.hip`, `pighead_pump.hip`, `rack_and_toy.hip`:
+
+| | Bodies | Substeps | Iterations | Cook time per frame |
+|---|---|---|---|---|
+| `bike.hip` | rigid | 5 | 30 | about 200 ms |
+| `clockwork.hip` | rigid | 5 | 12 | about 90 ms |
+| `pighead_pump.hip` | rigid, cloth (closed) | 5 | 10 | about 70 ms |
+| `rack_and_toy.hip` | rigid, cloth, softbody | 5 | 10 | about 100 ms |
+
+Tested on an RTX 3090 Ti with other programs using the GPU.
+
+<img src="media/bike.webp" width="49%"> <img src="media/clockwork.webp" width="49%">
+
+<img src="media/pighead_pump.webp" width="49%"> <img src="media/rack_and_toy.webp" width="49%">
+
+and `examples/demos_old.hip`:  
 <img src="media/01_layers_on_sphere.webp" width="24%"> <img src="media/03_drape_pighead.webp" width="24%"> <img src="media/06_resolution_res_5k.webp" width="24%"> <img src="media/07_squishy_pighead.webp" width="24%"> 
 
 <img src="media/04_sewn_layers_electra.webp" width="24%"> <img src="media/09_sewn_characters_capybara.webp" width="24%"> <img src="media/09_sewn_characters_electra.webp" width="24%">
 
 <img src="media/02_twist.webp" width="24%"> <img src="media/08_soft_toys.webp" width="24%">
 <img src="media/10_toy_pile.webp" width="24%">
+
+## Node Tree
+
+<img src="media/constraints_graph.webp" width="100%">
+
+The nodes are in SOPs, under NeDO in the Tab menu.
+
+The nodes are wired as Vellum's are. NeDO Constraints, NeDO Joint and NeDO Solver have the same three inputs and outputs: Geometry, Constraints and Collider. Chain them by wiring each output into the same input of the next node.
+
+| Node Type | Nodes | |
+|---|---|---|
+| Bodies (yellow) | NeDO Cloth, NeDO Softbody, NeDO Rigid | set the geometry's type and material: cloth, soft body or rigid body |
+| Constraints (cyan) | NeDO Constraints, NeDO Joint | connect points with constraints, rigid pieces with joints |
+| Solver (red) | NeDO Solver | solves the scene |
+
+### Inputs and Outputs
+
+The inputs and outputs work like Vellum's: Geometry, Constraints and Collider, in the same order.
+
+- Geometry: cloth, soft bodies and rigid bodies merged, solved together. it starts from its shape at Start Frame, clear of the collider, and keeps its point count
+  - `rest` point attribute: the rest shape. without it, the shape at Start Frame
+  - `v` point attribute: the start velocity. on a rigid piece `w` is its spin
+  - the Bodies nodes' attributes, which can also be painted or set by hand: `cloth_density`, `cloth_stiffness_scale` and `cloth_bend_scale` on points, `young_modulus`, `tet_density` and `tet_stiffness_scale` on primitives
+  - out of the Solver: `v`, and `w` on rigid pieces. `N` that came in is made again
+- Constraints: the Solver reads primitives by their `type` attribute, so they can be made by hand too: `nedo_pin` (1 point, Soft with a `stiffness`), `nedo_attach` (1 point, `target_path` to a SOP, `target_pts` and `target_weights` of a triangle on it), `nedo_stitch` (a line of 2 or 3 points, `stitch_ratio`), `nedo_distance` (2 points, `restlength`), `nedo_pressure` (`restscale`). the others need a `stiffness` above 0
+  - a pin holds its point where the Geometry input has it on each frame: animate the input to move it
+  - out of the Solver: the constraints, on the simulated points
+- Collider: polygons, closed, keeping its point count. near holes the solver can mistake inside for outside
+  - out of the Solver: the collider. with Body Motion on, as the solver moved it
+
+- Joint Points (input, NeDO Joint only): a joint per point. `P` is the anchor, `jointtype` and `piecea` it has to have, a Distance `anchorb` too, other attributes are named as the joint's parameters. Fill from Input turns them into entries of the list
+
+### Bodies
+
+<img src="media/nodes_bodies.webp" width="42%">
+
+| Type | Input Geometry | |
+|---|---|---|
+| NeDO Cloth | any polygons | a thin sheet that stretches and bends |
+| NeDO Softbody | closed polygons | a solid that deforms, filled with tetrahedra |
+| NeDO Rigid | closed polygons | a solid that does not deform |
+
+NeDO Rigid makes a body of each value of its Piece Attribute, `name` by default, or of each connected piece. Copy pieces before NeDO Rigid: copies of a marked piece become one body.
+
+### Constraints
+
+#### NeDO Constraints
+
+<img src="media/nodes_constraints.webp" width="100%">
+
+Connects points of cloth, soft bodies and rigid pieces.
+
+| Type | | Works on |
+|---|---|---|
+| Pin (Soft, Permanent) | holds a point in place | cloth, soft body, rigid (Permanent) |
+| Attach | makes a point follow the collider | cloth, soft body → collider |
+| Stitch | sews two objects together: the gap goes to 0 | cloth, soft body → cloth, soft body, rigid |
+| Glue | holds two objects at the distance they start at | cloth, soft body → cloth, soft body, rigid |
+| Struts | adds springs through the inside of one object, to keep its volume | cloth, soft body |
+| Surface Struts | adds springs along the surface of one object, to stiffen it | cloth, soft body |
+| Pressure | keeps the volume inside a closed cloth | closed cloth |
+
+Stitch with Source on Constraints Input Lines stitches open lines of 2 or 3 points on its Constraints input: the first point onto the second, or onto the spot between the second and third that `stitch_ratio` picks (0 the second, 1 the third).
+
+#### NeDO Joint
+
+<img src="media/nodes_joints.webp" width="69%">
+
+Joins two rigid pieces, or one to the world.
+
+| Type | |
+|---|---|
+| Ball | lets the pieces turn freely about Anchor |
+| Hinge | lets the pieces turn about Axis |
+| Slider | lets the pieces slide along Axis |
+| Weld | fixes the pieces to each other |
+| Distance | keeps Anchor A and Anchor B at the distance they start at |
+
+Piece A and Piece B take a piece by its id, `@nedo_piece=rigid1_3`, or by its name, `@name=door`.
+
+### Pack and Unpack
+
+NeDO Pack and NeDO Unpack are Vellum Pack and Vellum Unpack: use them as in Vellum, to merge several setups' geometry and constraints. 
+
+### Solver
+
+<img src="media/nodes_solver.webp" width="16%">
+
+Two parameters set the solve:
+
+- Substeps: solver steps per frame. it follows the frame rate: by default 300 / FPS, the 1/300 s time step NeDO was trained at (12 at 24 fps, 5 at 60). more substeps are not more accurate and can make it unstable
+- Iterations: solver iterations per step. this is the one that trades quality for speed: more for dense cloth, fewer for speed
+
+#### Upstreams
+
+The Solver's Backend parameter picks one of two upstreams.
+
+| Backend | | Simulates |
+|---|---|---|
+| NeDO | the NeDO authors' own code | cloth, soft bodies |
+| NeDO in Newton | the NeDO authors' solver inside the Newton physics engine | cloth, soft bodies, rigid bodies and joints |
+| Automatic | NeDO in Newton when the Geometry input has rigid pieces, else NeDO | |
+
+A parameter's tooltip begins with the upstream the parameter comes from: `[NeDO]`, `[NeDO Newton]`, or `[NeDO, NeDO Newton]` for both. No tag means the parameter is this tool's own.
+
+### Viewport States
+
+Select the node and press Enter in the viewport.
+
+- NeDO Solver: grab anything simulated and drag it. the timeline plays while you hold on. the mouse wheel sets the strength
+- NeDO Joint: click a piece for Piece A, Shift-click one for Piece B, drag the anchors.
+
+<img src="media/solver_brush.webp" width="49%"> <img src="media/joint_state.webp" width="49%">
+
+## Limits
+
+- two runs of the same scene differ slightly. Deterministic makes them identical, with the NeDO upstream only
+- NeDO in Newton: cloth runs 2 to 3 times slower than on NeDO. NeDO has no rigid bodies, so a scene with one rigid piece runs entirely on NeDO in Newton
+- NeDO in Newton: a moving collider does not carry rigid bodies along by friction
 
 ## Requirements
 
@@ -32,100 +174,14 @@ Some of these example scenes are in `examples/demos.hip`.
 
 1. Unzip it into a folder you keep. Houdini loads the tool from there.
 2. Close Houdini.
-3. Run Install.bat. It sets up its own Python with PyTorch in `.venv`, and fetches NeDO with its checkpoint from upstream into `.deps`.
+3. Run Install.bat. It sets up its own Python with PyTorch in `.venv`, with Newton and newton-neural, and fetches NeDO with its checkpoint from upstream into `.deps`.
 
 Uninstall.bat unlinks it and deletes the folder if you say so.
 
-## Use
-
-NeDO Solver is in SOPs, under NeDO in the Tab menu. Wire the cloth into the first input and the collider into the third. The first frame starts the solver service and loads NeDO (a few seconds longer the very first time).
-
-### Inputs
-
-- first input: the cloth. polygons, or tetrahedra (Solid Conform) for a soft solid
-  - it starts from its shape at Start Frame, clear of the collider
-  - the number of points must not change from frame to frame
-  - `Pin Group`: points that follow the input. animate the input to move them
-  - `Attach Group`: points pulled toward the input by springs
-  - `rest` point attribute: the rest shape. without it, the shape at Start Frame
-  - `v` point attribute: the start velocity
-  - `tet_density` and `tet_stiffness_scale` primitive attributes: density and stiffness per tetrahedron
-- second input: stitches, optional. open lines of 2 or 3 points, read at Start Frame
-  - their point numbers are the cloth's point numbers
-  - a line of 2 points pulls its first point onto its second point
-  - a line of 3 points pulls its first point onto a spot on the straight line from its second point to its third point
-     - the `stitch_ratio` primitive attribute picks that spot: 0 is the second point, 1 is the third point, 0.5 is halfway between them. without the attribute it is 0
-  - Vellum Constraints makes them: set it to Stitch Points with Use Closest Primitive off and wire in its second output. its other constraints are skipped
-- third input: the collider, optional. polygons
-  - it should be closed: near holes the solver can mistake inside for outside
-  - the number of points must not change from frame to frame
-  - `Exclude Group`: polygons the cloth does not collide with
-
-### Outputs
-
-- the first output is the simulated cloth
-- the second output is the collider. with Body Motion on it is the collider as the solver moved it
-
-### Parameters
-
-The parameters are NeDO's own, with its names in brackets and its defaults.  
-Every parameter is read at Start Frame and kept for the run. the two contact stiffnesses can be keyframed.
-
-| Parameter | |
-|---|---|
-| **Solver** | |
-| Iterations (iterations) | per step. dense cloth wants more |
-| Initialization (initialization) | the guess each step starts from. Inertial keeps going at the velocity, Gravity adds a step of gravity, Adaptive adds as much of it as the point sped up downward last step |
-| CUDA Graph (cuda_graph) | faster. turn it off only to look into a problem |
-| Deterministic | same result every run, bit for bit. several times slower |
-| Compute Energy (compute_energy) | writes the energy terms as `energy_*` detail attributes |
-| **Cloth** | |
-| Density (density) | mass per area, kg/m² |
-| Stretch (tri_ke), Area (tri_ka) | stretch and area stiffness, N/m |
-| Bend (edge_ke) | bend stiffness |
-| **Solid** | |
-| Density (tet_density) | mass per volume, kg/m³ |
-| Young's Modulus (young_modulus) | stiffness, Pa |
-| Poisson Ratio (poisson_ratio) | how much the solid keeps its volume. below 0.5 |
-| Lame Shift (lame_shift) | NeDO's shifted Lamé parameter. on by default |
-| **Physics** | |
-| Substeps | solver steps per frame. 12 at 24 fps is about the 300 Hz NeDO was trained at |
-| Gravity (gravity) | along -Y, m/s² |
-| Damping Rate (damping_rate) | slows everything down, per second |
-| Friction (friction) | against the collider |
-| Cloth Friction (cloth_friction) | between the cloth and itself. off uses Friction |
-| Friction Epsilon (friction_eps) | speed below which friction holds, m/s |
-| **Contact** | |
-| Collider Radius (body_contact_radius), Collider Stiffness (body_contact_stiffness) | contact with the collider |
-| Cloth Radius (cloth_contact_radius), Cloth Stiffness (cloth_contact_stiffness) | contact between cloth layers |
-| Exclude Group | collider primitives the cloth doesn't collide with. their points still move |
-| DAT (dat), Reuse Contacts (reuse_contacts), DAT Gamma (dat_gamma) | NeDO's intersection-free stepping |
-| Query Radius (query_radius) | how far contacts are looked for, m |
-| Filter Rings (filter_rings) | neighbors this many edges away never collide |
-| Rest Exclusion Radius (rest_exclusion_radius) | solids: pairs this close at rest never collide |
-| **Constraints** | |
-| Pin Group | points that follow the cloth input |
-| Prescribe Pins (prescribe_pins) | move pins to their targets before each step |
-| Stitch Stiffness (stitch_stiffness) | stiffness of the stitches |
-| Attach Group, Attachment Stiffness (attachment_stiffness) | points pulled toward the cloth input by springs. stiffness 0 turns them off |
-| **Body Motion** | |
-| Body Motion (body_motion) | solves the collider with the cloth, so the cloth can hold it back. ignores Prescribe Pins and CUDA Graph. pins hold to about a millimeter. attached points still aim at the cloth input, where upstream's own driver aims them at the held-back collider. keyframes on the contact stiffnesses have no effect |
-| Refresh Interval (refresh_interval), Self Contact (self_contact), Pair Contact Stiffness (pair_contact_stiffness), Pair Contact Radius (pair_contact_radius) | its contact settings |
-| **Advanced** | |
-| Edge Epsilon (edge_eps), VT Buffer Size (vt_buffer_size), EE Buffer Size (ee_buffer_size), Grid Row Reserve (grid_row_reserve), Graph Pair Reserve (graph_pair_reserve) | contact search limits. off is NeDO's default |
-
-The node does not stop a solve that goes bad, it shows what the solver gives. The usual cause is cloth inside the collider at the start frame.
-
-## Limits
-
-- one material per node. no wind
-- the collider can't change topology, and should be closed
-- two runs of the same scene are close but not identical, unless Deterministic is on
-- Windows and NVIDIA only
-
 ## Credits
 
-NeDO is by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin and Anka He Chen: [code](https://github.com/zhojyu/nedo) (Apache License 2.0), [project page](https://zhoujingyu.com/nedo/). The installer fetches NeDO, including its pretrained checkpoint, from upstream at commit `50b39c7`.
+NeDO is by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin and Anka He Chen: [code](https://github.com/zhojyu/nedo) (Apache License 2.0), [project page](https://zhoujingyu.com/nedo/), at commit `7fdfb8c`.  
+The NeDO in Newton upstream is [Newton](https://github.com/newton-physics/newton) 1.8.0 and [newton-neural](https://github.com/newton-physics/newton-neural) at commit `a0099d8` from its pull request 8 (both Apache License 2.0).
 
 ## License
 
