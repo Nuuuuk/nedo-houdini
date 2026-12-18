@@ -267,7 +267,7 @@ def check_env(gpu):
     for code, hint in (
         (
             cuda,
-            f"The NVIDIA driver (version {gpu['driver']}) may be too old for CUDA 12.6. Install the latest driver from {DRIVER_URL}, restart the computer, and run Install.bat again.",
+            f"The NVIDIA driver (version {gpu['driver']}) may be too old for CUDA 13.0: install the latest from {DRIVER_URL}, restart the computer, and run Install.bat again. A GPU older than the RTX 20 series is not supported.",
         ),
         (imports, "Delete .deps\\nedo and .venv and run Install.bat again."),
     ):
