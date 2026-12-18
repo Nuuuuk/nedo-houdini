@@ -52,6 +52,7 @@ NEWTON_OFF += ("body_motion", "use_refresh_interval", "refresh_interval", "self_
 NEWTON_OFF += ("pair_contact_stiffness", "use_pair_contact_radius", "pair_contact_radius")
 SESSIONS = {}  # asset node sessionId() -> its session on the service
 GRABS = {}  # asset node sessionId() -> the points the NeDO Brush holds: ids, targets, stiffness
+OPENING = {}  # asset node sessionId() -> a session the service still builds after Esc: see open_session
 _service = []
 
 
@@ -928,6 +929,7 @@ def session(sop, asset, start):
         return sess
     if settings.get("body_motion") is not None and not len(body0):
         raise hou.NodeError("Body Motion needs a collider.")
+    building = OPENING.pop(asset.sessionId(), None)  # taken before close(), which would drop it
     close(asset)
     c = service()
     with operation("Starting the NeDO service") as op:
@@ -959,7 +961,7 @@ def session(sop, asset, start):
     msg.update(penalties)
     msg.update(joined)
     msg.update(rigid)
-    reply = c.post("/sessions/open", msg)
+    reply = open_session(c, asset, key.hexdigest(), msg, building)
     sess = {"session": reply["session"], "quick": quick, "key": key.hexdigest(), "last": 0}
     sess.update(pins=pins, att=soft, glued=glue[1:], warnings=warnings, body_count=len(body0), solve=0.0)
     sess.update(sources=sources, targets=digest(glue[0]), keyed=keyed, rigid=rigid.get("rigid"))
@@ -1151,7 +1153,64 @@ def post_frame(c, op, msg, progress):
     return box["reply"]
 
 
+def open_session(c, asset, key, msg, job):
+    """/sessions/open on a thread under the progress window: building the solver takes seconds, minutes the
+    first time, and Esc ends the cook at once. The service goes on building; the next cook with the same
+    inputs takes that session, job, one with others closes it"""
+    if job is not None and job["key"] != key:
+        abandon(job)
+        job = None
+    if job is None:
+        job = {"key": key, "box": {}, "port": c.port}
+
+        def run():
+            other = client.Client(c.port)  # the usual connection may be used meanwhile, after Esc
+            try:
+                job["box"]["reply"] = other.post("/sessions/open", msg)
+            except Exception as e:
+                job["box"]["error"] = e
+            if other.conn is not None:
+                other.conn.close()
+            if job.get("abandoned"):
+                drop(job)
+
+        job["thread"] = threading.Thread(target=run, daemon=True)
+        job["thread"].start()
+    try:
+        with operation("Building the NeDO solver") as op:
+            while job["thread"].is_alive():
+                job["thread"].join(0.05)
+                op.updateLongProgress(
+                    -1.0, "Building the NeDO solver for this scene (minutes the first time)"
+                )
+    except hou.OperationInterrupted:
+        OPENING[asset.sessionId()] = job
+        raise
+    if "error" in job["box"]:
+        raise job["box"]["error"]
+    return job["box"]["reply"]
+
+
+def abandon(job):
+    """a session being built that no cook will take: closed once it is there"""
+    job["abandoned"] = True
+    if not job["thread"].is_alive():
+        drop(job)
+
+
+def drop(job):
+    if "reply" in job["box"]:
+        try:
+            ended = {"session": job["box"]["reply"]["session"]}
+            client.Client(job["port"], timeout=5.0).post("/sessions/close", ended)
+        except client.ServiceError:
+            pass  # closed already, or the service is gone
+
+
 def close(asset):
+    job = OPENING.pop(asset.sessionId(), None)
+    if job is not None:
+        abandon(job)
     sess = SESSIONS.pop(asset.sessionId(), None)
     if sess is not None:
         try:
