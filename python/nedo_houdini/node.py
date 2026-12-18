@@ -687,12 +687,6 @@ def cook(sop):
         sop.addWarning(text)
     for text in unused(asset, sess, start):
         sop.addWarning(text)
-    grab = GRABS.get(asset.sessionId(), {})
-    if grab.get("left"):
-        sop.addWarning(
-            f"The NeDO Brush holds the {len(grab['ids'])} points nearest where it picked, and not "
-            f"{grab['left']} more within its radius. Make the radius smaller to hold what it covers."
-        )
     values = {f"energy_{k}": v for k, v in reply.get("energy", {}).items()}
     for name, value in {**values, **reply.get("metrics", {})}.items():
         geo.addAttrib(hou.attribType.Global, name, type(value)(0))

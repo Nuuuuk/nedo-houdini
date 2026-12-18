@@ -861,15 +861,16 @@ class Session:
             targets[:n] = np.asarray(grab["targets"], np.float32).reshape(-1, 3)[:n]
             stiffness = np.asarray(grab["stiffness"], np.float32)[:n]
             k[:n] = np.where(self.particle[held] >= 0, stiffness, 0.0)
-            # a held piece: one spring, from the mean of its held points to the mean of their targets
+            # a held piece: one spring, from the mean of its held points to the mean of their targets, each
+            # point by its stiffness: a place on a face is its corners by how much of it each has
             on = (self.rigid[held] >= 0) & (stiffness > 0)
             # a body's frame is the world's at the start
-            np.add.at(local, self.rigid[held[on]], self.pos0[held[on]])
-            np.add.at(to, self.rigid[held[on]], targets[:n][on])
+            np.add.at(local, self.rigid[held[on]], self.pos0[held[on]] * stiffness[on, None])
+            np.add.at(to, self.rigid[held[on]], targets[:n][on] * stiffness[on, None])
         if self.solver.extra is not None:
             for a, values in zip(self.grab, (ids, targets, k)):
                 a.assign(values)
-        count = np.bincount(self.rigid[held[on]], minlength=self.body_count)
+        count = np.bincount(self.rigid[held[on]], stiffness[on], self.body_count)
         b = np.flatnonzero(count)
         if not len(b) and not self.handed.any():
             return
