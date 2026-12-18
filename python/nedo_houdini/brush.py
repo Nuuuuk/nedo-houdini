@@ -23,8 +23,8 @@ HUD = {
     "icon": "SOP_vellumbrush",
     "rows": [
         {"id": "grab", "label": "Grab and drag", "key": "LMB"},
-        {"id": "strength", "label": "Strength", "value": ""},
-        {"id": "wire", "label": "Wireframe", "key": "W", "value": ""},
+        {"id": "strength", "label": "Strength", "key": "mousewheel", "value": ""},
+        {"id": "over", "label": "Highlight under the pointer", "key": "H", "value": ""},
     ],
 }
 
@@ -108,6 +108,7 @@ class Brush:
         self.line = hou.GeometryDrawable(scene_viewer, hou.drawableGeometryType.Line, "nedo_brush_line")
         self.line.setParams({"color1": LINE, "line_width": 2.0})
         self.strength = 1000.0
+        self.lit = True  # the piece under the pointer filled before a click, which H switches
         self.guides = {}
 
     def shading(self, viewport):
@@ -144,7 +145,13 @@ class Brush:
             )
 
     def onKeyEvent(self, kwargs):
-        if kwargs["ui_event"].device().keyString().lower() != "w":
+        key = kwargs["ui_event"].device().keyString().lower()
+        if key == "h":
+            self.lit = not self.lit
+            self.show()
+            self.hud()
+            return True
+        if key != "w":
             return False
         on = not self.wired()
         for viewport in self.viewer.viewports():
@@ -162,9 +169,17 @@ class Brush:
         self.strength = kwargs["state_parms"]["strength"]["value"]
 
     def hud(self):
-        self.viewer.hudInfo(
-            values={"strength": f"{self.strength:.4g}", "wire": "on" if self.wired() else "off"}
+        self.viewer.hudInfo(values={"strength": f"{self.strength:.4g}", "over": "on" if self.lit else "off"})
+
+    def onMouseWheelEvent(self, kwargs):
+        """each notch a tenth more or less Strength, held or not: what is held is pulled as hard at once"""
+        value = kwargs["state_parms"]["strength"]["value"] * 1.1 ** np.sign(
+            kwargs["ui_event"].device().mouseWheel()
         )
+        kwargs["state_parms"]["strength"]["value"] = value
+        self.parms(kwargs)
+        self.hud()
+        return True
 
     def ray(self, ui_event):
         """the mouse ray in the Solver's own space"""
@@ -269,6 +284,7 @@ class Brush:
         the pointer; or nothing"""
         held, over, geo = self.held, self.over, self.node.geometry() if self.node is not None else None
         on = over is not None and geo is not None and geo.pointCount() == self.found[0][0]
+        on = on and (held is not None or self.lit)  # H hides it before a click, not what is held
         if on:
             pos = solver.points(geo)
             now = hou.Geometry(
