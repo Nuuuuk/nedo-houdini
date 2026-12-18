@@ -1,5 +1,5 @@
-"""NeDO Joint in the viewport: the node's geometry ghosted and the pieces filled in the guide's colors over
-it, the current joint's outlined, each joint's gizmo drawn over them with its name on a tag; a click on a
+"""NeDO Joint in the viewport: the pieces filled in the guide's colors over the node's geometry as it is
+shaded, the current joint's outlined, each joint's gizmo drawn over them with its name on a tag; a click on a
 piece names it in the current joint, a click on a joint's gizmo, marker or tag makes it the current one;
 a handle for its anchor, which on a Hinge or a Slider is its axis's handle and turns the axis too, one for
 the other end of a Distance, L for its limit and the wheel for its range."""
@@ -52,13 +52,13 @@ HANDLES = {
     "axis": ("vector", ("hinge", "slider"), ""),
     "anchorb": ("xform", ("distance",), MOVE),
 }
-ALPHA = 0.2  # the pieces' fill, over their ghosted shading
+ALPHA = 0.35  # the pieces' fill, over their shading. Not over Houdini's ghosted look: a face lit from above
+# is past white there, and a fill under 1 leaves it white
 # the fill and the outlines on every face, also one whose normal points inward: a face drawable culls back
 # faces when the viewport's Remove Backfaces is on
 FILL = {"backface_culling": False}
 LINES = {"line_width": 2.0, "use_cd": True, "fade_factor": 1.0}  # gizmos: as strong where pieces hide them
 LIT = (1.0, 1.0, 1.0)  # the marker, gizmo and tag under the mouse
-GHOSTED = (hou.displaySetType.DisplayModel, hou.displaySetType.CurrentModel)
 # a joint's tag: its name on a dark half transparent box, beside its marker, as Kimodo's pose labels
 TAG_BOX = (0.0, 0.0, 0.0, 0.55)
 TAG_PAD = (6, 3)  # pixels between the text and the box's edge, across and up
@@ -85,12 +85,12 @@ class JointState:
         self.tags = []  # each tag drawn: its entry from 1 and its box on the screen, x0, y0, x1, y1
         self.drag = None  # a handle being dragged: its name and the limits it started from
         self.undo = False  # whether a handle's undo block is open: begun, and not ended yet
-        self.ghosted = []
+        self.stale = False  # whether a refresh waits for the call that changes parameters to end
         self.filled = True  # the pieces filled and Piece A and B glowing in their colors, which H switches
         face, line = hou.drawableGeometryType.Face, hou.drawableGeometryType.Line
         point = hou.drawableGeometryType.Point
         self.fill = hou.GeometryDrawable(scene_viewer, face, "nedo_joint_fill")
-        self.fill.setParams({"use_cd": True, "color1": (1.0, 1.0, 1.0, ALPHA), **FILL})
+        self.fill.setParams({"use_cd": True, **FILL})  # Alpha on the primitives: color1's would multiply it
         self.glows = {}
         for name, rgb in (("a", joint.A), ("b", joint.B), ("hover", (1.0, 1.0, 1.0))):
             glow = hou.GeometryDrawable(scene_viewer, face, "nedo_joint_" + name)
@@ -119,7 +119,6 @@ class JointState:
                 hou.Handle(self.viewer, name).applySettings(settings)
         self.text.show(True)
         self.boxes.show(True)
-        self.ghost(True)
         self.guide()
         self.refresh()
 
@@ -137,9 +136,12 @@ class JointState:
         try:
             PENDING.pop(self.node.sessionId(), None)
             self.node.removeEventCallback((hou.nodeEventType.ParmTupleChanged,), self.changed)
-        except (hou.OperationFailed, hou.ObjectWasDeleted):
+        except (
+            hou.OperationFailed,
+            hou.ObjectWasDeleted,
+            AttributeError,
+        ):  # the last: entered without a node
             pass
-        self.ghost(False)
         self.guide()
         self.viewer.clearPromptMessage()
 
@@ -161,23 +163,6 @@ class JointState:
             except hou.OperationFailed:
                 pass
 
-    def ghost(self, on):
-        """the node's own geometry ghosted, as Houdini ghosts what is not edited, so the gizmos inside the
-        pieces show; as it was on leaving"""
-        if on:
-            for viewport in self.viewer.viewports():
-                for kind in GHOSTED:
-                    shown = viewport.settings().displaySet(kind)
-                    self.ghosted.append((shown, shown.isUsingGhostedLook()))
-                    shown.useGhostedLook(True)
-            return
-        for shown, was in reversed(self.ghosted):
-            try:
-                shown.useGhostedLook(was)
-            except hou.ObjectWasDeleted:
-                pass
-        self.ghosted = []
-
     def guide(self):
         """the node's guide, which is empty while the state draws it, cooked again; the viewport fetches it
         only when what is downstream changes, so Show Guide Geometry goes off and on, outside the undo
@@ -193,7 +178,18 @@ class JointState:
                 shown.set(1)
 
     def changed(self, **kwargs):
-        self.refresh()
+        """one refresh for all the parameters a call changes, once it ended: Fill from Input sets a
+        thousand, and while the list grows its new entries are not there yet"""
+        import hdefereval  # Houdini has it with a UI alone
+
+        if not self.stale:
+            self.stale = True
+            hdefereval.executeDeferred(self.fresh)
+
+    def fresh(self):
+        self.stale = False
+        if LIVE.get(self.viewer.name()) is self:
+            self.refresh()
 
     def current(self):
         return joint.chosen(self.node) + 1
@@ -222,7 +218,7 @@ class JointState:
             first = np.array([p[0] if p else -1 for p in joint.prim_points(mesh)], np.int64)
             prim = np.where(first >= 0, body[np.maximum(first, 0)], -1)
             shown = joint.colored(mesh, body, np.ones((len(ids), 3)))
-            shown.addAttrib(hou.attribType.Prim, "Alpha", ALPHA)
+            joint.per_prim(shown, "Alpha", ALPHA)
             self.mesh = (key, mesh, body, ids, prim[prim >= 0], shown)
             self.edges = {}  # each outlined piece's own faces
         return self.mesh[1:]

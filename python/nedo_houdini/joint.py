@@ -337,13 +337,22 @@ def color(i):
     return colorsys.hsv_to_rgb((i * 0.618034) % 1.0, 0.55, 0.9)
 
 
+def per_prim(geo, name, default):
+    """a primitive attribute of this name alone: one the geometry came with, on any class, would stop it
+    being made or be drawn over it"""
+    for find in (geo.findVertexAttrib, geo.findPointAttrib, geo.findPrimAttrib):
+        if find(name):
+            find(name).destroy()
+    geo.addAttrib(hou.attribType.Prim, name, default)
+
+
 def colored(mesh, body, colors):
     """the rigid pieces' primitives of mesh alone, each with the Cd of its piece, colors[piece]"""
     geo = hou.Geometry(mesh)
     first = np.array([p[0] if p else -1 for p in prim_points(geo)], np.int64)
     piece = np.where(first >= 0, body[np.maximum(first, 0)], -1)
     geo.deletePrims([geo.prim(i) for i in np.flatnonzero(piece < 0).tolist()], keep_points=False)
-    geo.addAttrib(hou.attribType.Prim, "Cd", (1.0, 1.0, 1.0))
+    per_prim(geo, "Cd", (1.0, 1.0, 1.0))
     cd = np.asarray(colors, np.float32).reshape(-1, 3)[piece[piece >= 0]]
     geo.setPrimFloatAttribValuesFromString("Cd", cd.tobytes())
     return geo
@@ -355,6 +364,13 @@ def chosen(asset):
         if asset.evalParm(f"current{i + 1}"):
             return i
     return -1
+
+
+def badge(asset):
+    """what the node says beside its name, as NeDO Constraints says its type: its joint's type, Multi with
+    more than one, nothing with none. The joints of the Joint Points input are not counted"""
+    count = asset.evalParm("joints")
+    return asset.evalParm("jointtype1").capitalize() if count == 1 else "Multi" * (count > 1)
 
 
 def flipped(asset):

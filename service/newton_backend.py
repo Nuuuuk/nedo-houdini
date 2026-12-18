@@ -28,8 +28,18 @@ INITIALIZATION = {
 }
 # the cloth NeDO trained with: stretch and area stiffness in N/m, bend stiffness. The scales multiply them
 TRI_KE, TRI_KA, EDGE_KE = 10.0, 20.0, 1.0e-3
-# a held body's spring, Newton's Picking defaults: stiffness [1/s^2], damping [1/s], the most acceleration [g]
-PICK_STIFFNESS, PICK_DAMPING, PICK_MAX_ACCELERATION = 500.0, 45.0, 5.0
+# a held body's spring. Newton's Picking defaults: stiffness for the body's own mass [1/s^2], and damping
+# [1/s], taken as the part of the stiffness it is. Our own: HAND times the Brush's Strength [N/m] on top, for
+# what the body carries or drives, the pull of that many of the Brush's points on cloth. And the most speed
+# of the hand's target [m/s], as upstream's rigid demo page has it: a jump of the pointer throws nothing
+PICK_STIFFNESS, PICK_DAMPING, HAND, PULL_SPEED = 500.0, 45.0, 10.0, 5.0
+# the most a hand pulls. Newton's Picking speeds its body up by 5 g at most; ours pulls what the body
+# carries or drives too, so the most is that for every piece together [m/s^2]: pulled further, a hand
+# pulls no harder, and what is stuck stays whole. Our own way to it, a spring softer the longer it is
+PICK_MOST = 5.0 * 9.81
+# the solver keeps a drive's stiffness as it is built and lets the one of a later step be no more: a hand's is
+# built with this, more than any hand's [N/m]
+HAND_MOST = 1.0e12
 # Newton's warnings the node shows in plain words, by what they say, {} the first number in it; the others as
 # they are, but those it does not show at all. Two joints on one pair of pieces, or from one piece to the world,
 # are a door on two hinges: the solver adds them up, measured to hold
@@ -43,47 +53,6 @@ QUIET = ("another joint already connects these bodies",)
 # several transforms with room and is a micrometre on a piece 10 cm from the origin. A point within that part
 # of the largest coordinate of a point or a line is on it
 ON = 1e-5
-
-
-@wp.kernel
-def _drag(
-    held: wp.array[wp.int32],
-    local: wp.array[wp.vec3],
-    targets: wp.array[wp.vec3],
-    body_q: wp.array[wp.transform],
-    body_qd: wp.array[wp.spatial_vector],
-    body_com: wp.array[wp.vec3],
-    body_mass: wp.array[float],
-    body_inv_inertia: wp.array[wp.mat33],
-    body_f: wp.array[wp.spatial_vector],
-):
-    """a held body pulled by its point towards the target: newton/_src/viewer/kernels.py's
-    apply_picking_force_kernel, a body per thread, with the inertia at the point Picking finds for a free
-    body, (J H^-1 J^T)^-1 in the body's frame. Its eigenvalues are within Picking's cap, the mass"""
-    b = wp.tid()
-    if held[b] == 0:
-        return
-    X = body_q[b]
-    p = wp.transform_point(X, local[b])
-    offset = p - wp.transform_point(X, body_com[b])
-    v = newton.math.velocity_at_point(body_qd[b], offset)
-    accel = PICK_STIFFNESS * (targets[b] - p) - PICK_DAMPING * v
-    mass = body_mass[b]
-    max_acceleration = PICK_MAX_ACCELERATION * 9.81
-    r = wp.transform_get_rotation(X)
-    arm = wp.skew(local[b] - body_com[b])
-    inertia_at_point = wp.inverse(wp.identity(3, float) / mass - arm * body_inv_inertia[b] * arm)
-    force = wp.quat_rotate(r, inertia_at_point * wp.quat_rotate_inv(r, accel))
-    if wp.length(force) > max_acceleration * mass:
-        force = force * (max_acceleration * mass / wp.length(force))
-    torque = wp.cross(offset, force)
-    torque_body = wp.quat_rotate_inv(r, torque)
-    rotational_acceleration_sq = wp.dot(torque_body, body_inv_inertia[b] * torque_body) / mass
-    if not wp.isfinite(rotational_acceleration_sq):
-        torque = wp.vec3(0.0)
-    elif rotational_acceleration_sq > max_acceleration * max_acceleration:
-        torque = torque * (max_acceleration / wp.sqrt(rotational_acceleration_sq))
-    wp.atomic_add(body_f, b, wp.spatial_vector(force, torque))
 
 
 @wp.kernel
@@ -280,6 +249,9 @@ class Session:
         rest = np.asarray(m.get("rest", self.pos0), np.float32)
         radius = float(s["body_contact_radius"])
         builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, -float(s["gravity"]), 0.0))
+        # shapes look for each other within the Query Radius, as particles do: Newton's 0.1 m pairs up
+        # every piece of a small mechanism
+        builder.rigid_gap = float(s["query_radius"])
         self.particle = self.add_particles(builder, m, s, rest, radius)
         # a point in no face and no tetrahedron is not simulated: pins and rows on one are left out
         stray = (self.particle < 0) & (self.rigid < 0)
@@ -300,10 +272,10 @@ class Session:
                 f"{len(self.held_rows)} soft pins or attachments are on rigid pieces: there they hold hard, as "
                 "pins, and their Stiffness is not used. Joint Stiffness holds them."
             )
-        world = {child for _, child, parent in joined if parent < 0}
-        self.body_count = self.add_pieces(builder, m, set(self.rigid[held].tolist()) | world, radius)
+        self.body_count = self.add_pieces(builder, m, radius)
         self.anchors, anchor_ids = self.add_anchors(builder, held, balls0)
         drives = self.add_joints(builder, m, joined)
+        hands = np.array([self.add_hand(builder, b) for b in range(self.body_count)], np.int64)
         lengths, astray = self.add_rows(builder, m, stray)
         astray += int(stray[pins].sum()) + int(stray[att_ids].sum())
         if astray:
@@ -330,12 +302,23 @@ class Session:
         # the driven rows, as (their place among the frame's targets, their joint), and where their targets
         # are among the joints' coordinates, set each frame as upstream's grasp does
         self.drives = drives
-        if drives:
+        if drives or len(hands):
             self.target_q = self.control.joint_target_q.numpy()
+        if drives:
             self.drive_q = model.joint_target_q_start.numpy()[[j for _, j in drives]]
         self.enabled = model.joint_enabled.numpy() if model.joint_count else None
-        # the bodies a hand holds: whether, by which point in the body's frame, and towards where
-        self.drag = tuple(wp.zeros(model.body_count, dtype=t) for t in (wp.int32, wp.vec3, wp.vec3))
+        # the hands: each piece's joint, where its three targets and its three gains are among the joints',
+        # the joints' frames on the pieces, the gains, which pieces are held and where their targets are
+        self.hands = hands
+        self.hand_q = model.joint_target_q_start.numpy()[hands][:, None] + np.arange(3)
+        self.hand_dof = model.joint_qd_start.numpy()[hands][:, None] + np.arange(3)
+        self.hand_at = model.joint_X_c.numpy() if len(hands) else None
+        self.hand_gains = [a.numpy() for a in (model.joint_target_ke, model.joint_target_kd)]
+        if len(hands):
+            self.hand_gains[0][self.hand_dof] = 0.0
+            model.joint_target_ke.assign(self.hand_gains[0])
+        self.handed, self.hand_to = np.zeros(len(hands), bool), np.zeros((len(hands), 3), np.float32)
+        self.mass = model.body_mass.numpy()[: len(hands)] if len(hands) else None
         # the points a hand holds: slots written in place, which the recorded step reads
         self.grab = tuple(wp.zeros(GRAB_SLOTS, dtype=t) for t in (wp.int64, wp.vec3, float))
         stitches, (self.att_rows, attachments), pressure = self.penalties(m, rest)
@@ -421,10 +404,10 @@ class Session:
             ]
         return particle
 
-    def add_pieces(self, builder, m, linked, radius):
+    def add_pieces(self, builder, m, radius):
         """a body per rigid piece, its frame the world's at the start, its shape the piece's own mesh, and its
-        start motion; how many. A piece in linked, pinned or on a joint to the world, is a link held by its
-        joints alone, as add_body's free joint would be a second joint"""
+        start motion; how many. Each is a link: its joint to the world is its hand's (add_hand), in place of
+        add_body's free joint, which would be a second one"""
         pos0, rigid, dt = self.pos0, self.rigid, self.dt
         vel0 = np.asarray(m.get("velocity", np.zeros_like(pos0)), np.float32)
         faces = np.asarray(m.get("rigid_faces", ()), np.int64).reshape(-1, 3)
@@ -436,7 +419,7 @@ class Session:
             pts = np.flatnonzero(rigid == b)
             local[pts] = np.arange(len(pts))
             mesh = newton.Mesh(pos0[pts], local[faces[rigid[faces[:, 0]] == b]].ravel().astype(np.int32))
-            body = (builder.add_link if b in linked else builder.add_body)(xform=at(np.zeros(3)))
+            body = builder.add_link(xform=at(np.zeros(3)))
             cfg = material(0.0, 0.0, m["rigid_friction"][b], m["rigid_density"][b], radius)
             shape = builder.add_shape_mesh(body, mesh=mesh, cfg=cfg)
             # 2 m/dt^2: upstream's mean with the ground's small ke is about m/dt^2 a contact point, the mass
@@ -591,6 +574,8 @@ class Session:
             friction_epsilon=float(s["friction_eps"]),
             dat_conservative_bound_relaxation=float(s["dat_gamma"]),
             particle_enable_self_contact=model.particle_count > 0,
+            # Self Contact Detector: upstream's grid reads the triangles, so solids alone keep the BVH
+            particle_self_contact_detector=s["self_contact_detector"] if model.tri_count else "bvh",
             particle_self_contact_margin=margin,
             particle_self_contact_gap=max(reach - margin, margin),
             particle_topological_contact_filter_threshold=int(s["filter_rings"]),
@@ -640,10 +625,6 @@ class Session:
             m, st = self.model, self.state
             inputs = [self.wind, self.pull, self.dt, m.gravity, m.particle_mass, st.particle_qd]
             wp.launch(_wind, m.particle_count, [*inputs, st.particle_f])
-        if self.model.body_count:
-            m, st = self.model, self.state
-            inputs = [*self.drag, st.body_q, st.body_qd, m.body_com, m.body_mass, m.body_inv_inertia]
-            wp.launch(_drag, m.body_count, [*inputs, st.body_f])
         self.solver.step(self.state, self.other, self.control, None, self.dt)
         if self.solver.contacts is not None:
             found = self.solver.contacts
@@ -740,6 +721,18 @@ class Session:
                 "joint no drive."
             )
         return drives
+
+    def add_hand(self, builder, b):
+        """the joint a hand holds piece b by, from the world, off until a hand takes it: free all six ways,
+        the three along the axes with a drive, which hold() sets. As upstream's grasp drives its fingers, the
+        solver takes the drive's target and gains as they are at each step. An articulation of its own, as a
+        joint to the world is. Its joint"""
+        dof, axes = newton.ModelBuilder.JointDofConfig, (newton.Axis.X, newton.Axis.Y, newton.Axis.Z)
+        along = [dof(axis=a, target_ke=HAND_MOST, target_kd=0.0) for a in axes]
+        about = [dof(axis=a) for a in axes]
+        j = builder.add_joint_d6(-1, b, linear_axes=along, angular_axes=about, enabled=False)
+        builder.add_articulation([j])
+        return j
 
     def vary_cloth(self, builder, m, rest, tris, pts, ids):
         """the cloth's density, stiffness and bend per point, where they came along; ids its triangles'
@@ -849,15 +842,15 @@ class Session:
         """each rigid piece's angular velocity at frame k, radians per second"""
         return self.frames[k]["body_qd"][: self.body_count, 3:].copy()
 
-    def hold(self, m):
+    def hold(self, m, q):
         """the points a hand holds this frame: m["grab"] has ids, targets and stiffness, or is not there"""
         ids, targets, k = (
             np.zeros(GRAB_SLOTS, np.int64),
             np.zeros((GRAB_SLOTS, 3), np.float32),
             np.zeros(GRAB_SLOTS, np.float32),
         )
-        local, to = (np.zeros((self.model.body_count, 3), np.float32) for _ in range(2))
-        held, on = np.empty(0, np.int64), np.empty(0, bool)
+        local, to = (np.zeros((self.body_count, 3), np.float32) for _ in range(2))
+        held, on, stiffness = np.empty(0, np.int64), np.empty(0, bool), np.empty(0, np.float32)
         grab = m.get("grab")
         if grab is not None and len(grab["ids"]):
             held = np.asarray(grab["ids"], np.int64)[:GRAB_SLOTS]
@@ -868,18 +861,43 @@ class Session:
             targets[:n] = np.asarray(grab["targets"], np.float32).reshape(-1, 3)[:n]
             stiffness = np.asarray(grab["stiffness"], np.float32)[:n]
             k[:n] = np.where(self.particle[held] >= 0, stiffness, 0.0)
-            # a held body: one spring, from the mean of its held points to the mean of their targets
+            # a held piece: one spring, from the mean of its held points to the mean of their targets, each
+            # point by its stiffness: a place on a face is its corners by how much of it each has
             on = (self.rigid[held] >= 0) & (stiffness > 0)
             # a body's frame is the world's at the start
-            np.add.at(local, self.rigid[held[on]], self.pos0[held[on]])
-            np.add.at(to, self.rigid[held[on]], targets[:n][on])
+            np.add.at(local, self.rigid[held[on]], self.pos0[held[on]] * stiffness[on, None])
+            np.add.at(to, self.rigid[held[on]], targets[:n][on] * stiffness[on, None])
         if self.solver.extra is not None:
             for a, values in zip(self.grab, (ids, targets, k)):
                 a.assign(values)
-        count = np.bincount(self.rigid[held[on]], minlength=self.model.body_count)[:, None]
-        mean = np.maximum(count, 1).astype(np.float32)
-        for a, values in zip(self.drag, ((count[:, 0] > 0).astype(np.int32), local / mean, to / mean)):
-            a.assign(values)
+        count = np.bincount(self.rigid[held[on]], stiffness[on], self.body_count)
+        b = np.flatnonzero(count)
+        if not len(b) and not self.handed.any():
+            return
+        at_, goal = local[b] / count[b, None], to[b] / count[b, None]
+        # the target goes to where the hand is at PULL_SPEED at most, from where it was or, new, at once
+        way = goal - np.where(self.handed[b, None], self.hand_to[b], goal)
+        far = np.maximum(np.linalg.norm(way, axis=1, keepdims=True), 1e-9)
+        goal -= way * np.maximum(1.0 - PULL_SPEED * self.dt * self.substeps / far, 0.0)
+        strength = np.zeros(self.body_count, np.float32)
+        np.maximum.at(strength, self.rigid[held[on]], stiffness[on])
+        (ke, kd), stiff = self.hand_gains, PICK_STIFFNESS * self.mass[b] + HAND * strength[b]
+        # longer than its most pull makes it, the spring is as much softer, its damping with it
+        long = np.linalg.norm(goal - (rotate(q[b, 3:], at_) + q[b, :3]), axis=1)
+        stiff = np.minimum(stiff, PICK_MOST * self.mass.sum() / np.maximum(long, 1e-9))
+        self.handed[:] = False
+        self.handed[b], self.hand_to[b] = True, goal
+        ke[self.hand_dof], kd[self.hand_dof] = 0.0, 0.0
+        ke[self.hand_dof[b]] = stiff[:, None]
+        kd[self.hand_dof[b]] = stiff[:, None] * (PICK_DAMPING / PICK_STIFFNESS)
+        # the drive's coordinate is where the joint's frame on the piece is in the world
+        self.hand_at[self.hands[b], :3] = at_
+        self.target_q[self.hand_q[b]] = goal
+        self.enabled[self.hands] = self.handed
+        self.control.joint_target_q.assign(self.target_q)
+        values = {"X_c": self.hand_at, "target_ke": ke, "target_kd": kd, "enabled": self.enabled}
+        for name, value in values.items():
+            getattr(self.model, "joint_" + name).assign(value)
 
     def anchored(self, pins, att, prev):
         """the targets of the points that hold pieces to their anchors: the hard pins on pieces, then the
@@ -930,7 +948,7 @@ class Session:
         if rigid > found.rigid_contact_max:
             lines.append("Some contacts between rigid pieces found no room in Newton and were left out.")
         if soft > found.soft_contact_max:
-            lines.append("Some contacts of cloth or solids found no room in Newton and were left out.")
+            lines.append("Some contacts of cloth or soft bodies found no room in Newton and were left out.")
         return lines
 
     def step_to(self, m, notes):
@@ -964,7 +982,7 @@ class Session:
                 a.assign(values)
             # what rests on a moving collider is carried by friction, which needs its velocity
             self.collider.mesh.velocities.assign((body - prev["body"]) / (self.dt * self.substeps))
-        self.hold(m)
+        self.hold(m, self.frames[base]["body_q"])
         if self.drives and "joint_targets" in m:
             given = np.asarray(m["joint_targets"], np.float32)
             self.target_q[self.drive_q] = given[[i for i, _ in self.drives]]

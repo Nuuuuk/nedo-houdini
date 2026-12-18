@@ -29,6 +29,7 @@ PARMS += ("rest_exclusion_radius", "iterations", "edge_eps")
 PARMS += ("joint_stiffness",)  # NeDO in Newton's rigid_joint_linear_ke and rigid_joint_angular_ke
 PARMS += ("joint_damping",)  # and its rigid_joint_linear_kd and rigid_joint_angular_kd
 PARMS += ("initialization",)  # a menu, its token goes to the solver
+PARMS += ("self_contact_detector",)  # NeDO in Newton's menu, its token goes to the solver as well
 PARMS += (
     "checkpoint",
 )  # a file name in upstream's checkpoints folder or a path; empty is the service's default
@@ -37,8 +38,8 @@ TOGGLES = ("lame_shift", "dat", "reuse_contacts", "prescribe_pins", "cuda_graph"
 TOGGLES += ("compute_energy", "deterministic")
 TOGGLES += ("full_surface", "compile_network")  # NeDO in Newton's own
 OPTIONAL = ("cloth_friction", "vt_buffer_size", "ee_buffer_size", "grid_row_reserve", "graph_pair_reserve")
-# what cloth and solids are made of is set before the Solver, by NeDO Cloth and NeDO Solid, as attributes. These
-# are upstream's own values, for what came without: the attributes are read against them
+# what cloth and solids are made of is set before the Solver, by NeDO Cloth and NeDO Softbody, as attributes.
+# These are upstream's own values, for what came without: the attributes are read against them
 MATERIAL = {"density": 0.2, "tet_density": 1000.0, "young_modulus": 1.0e5}
 KINDS = ("nedo_pin", "nedo_attach", "nedo_stitch", "nedo_distance", "nedo_pressure")  # all the Solver reads
 KINDS += ("nedo_joint",)
@@ -51,6 +52,7 @@ NEWTON_OFF += ("body_motion", "use_refresh_interval", "refresh_interval", "self_
 NEWTON_OFF += ("pair_contact_stiffness", "use_pair_contact_radius", "pair_contact_radius")
 SESSIONS = {}  # asset node sessionId() -> its session on the service
 GRABS = {}  # asset node sessionId() -> the points the NeDO Brush holds: ids, targets, stiffness
+OPENING = {}  # asset node sessionId() -> a session the service still builds after Esc: see open_session
 _service = []
 
 
@@ -604,6 +606,7 @@ def settings_at(asset, start, cloth0):
     s = {name: asset.parm(name).evalAtFrame(start) for name in PARMS}
     s["backend"] = backend(asset, cloth0)
     s.update({name: bool(asset.parm(name).evalAtFrame(start)) for name in TOGGLES})
+    s["deterministic"] &= asset.evalParm("backend") == "nedo"  # of the menu alone: off on Automatic
     for name in OPTIONAL:
         on = asset.parm("use_" + name).evalAtFrame(start)
         s[name] = asset.parmTuple(name).evalAtFrame(start) if on else None
@@ -685,12 +688,6 @@ def cook(sop):
         sop.addWarning(text)
     for text in unused(asset, sess, start):
         sop.addWarning(text)
-    grab = GRABS.get(asset.sessionId(), {})
-    if grab.get("left"):
-        sop.addWarning(
-            f"The NeDO Brush holds the {len(grab['ids'])} points nearest where it picked, and not "
-            f"{grab['left']} more within its radius. Make the radius smaller to hold what it covers."
-        )
     values = {f"energy_{k}": v for k, v in reply.get("energy", {}).items()}
     for name, value in {**values, **reply.get("metrics", {})}.items():
         geo.addAttrib(hou.attribType.Global, name, type(value)(0))
@@ -709,7 +706,7 @@ def unused(asset, sess, start):
     blown = any(wind_at(asset, start)) or any(p.isTimeDependent() for p in asset.parmTuple("wind"))
     if blown and not sess["particles"]:
         found.append(
-            "Built-in Wind moves cloth and solids, and there are only rigid pieces here: it does nothing."
+            "Built-in Wind moves cloth and soft bodies, and there are only rigid pieces here: it does nothing."
         )
     return found
 
@@ -932,11 +929,10 @@ def session(sop, asset, start):
         return sess
     if settings.get("body_motion") is not None and not len(body0):
         raise hou.NodeError("Body Motion needs a collider.")
+    building = OPENING.pop(asset.sessionId(), None)  # taken before close(), which would drop it
     close(asset)
     c = service()
-    with hou.InterruptableOperation(
-        "NeDO", long_operation_name="Starting the NeDO service", open_interrupt_dialog=True
-    ) as op:
+    with operation("Starting the NeDO service") as op:
         c.ensure_running(
             on_wait=lambda health: op.updateLongProgress(
                 -1.0, "Loading the NeDO solver (minutes on the very first run)"
@@ -965,7 +961,7 @@ def session(sop, asset, start):
     msg.update(penalties)
     msg.update(joined)
     msg.update(rigid)
-    reply = c.post("/sessions/open", msg)
+    reply = open_session(c, asset, key.hexdigest(), msg, building)
     sess = {"session": reply["session"], "quick": quick, "key": key.hexdigest(), "last": 0}
     sess.update(pins=pins, att=soft, glued=glue[1:], warnings=warnings, body_count=len(body0), solve=0.0)
     sess.update(sources=sources, targets=digest(glue[0]), keyed=keyed, rigid=rigid.get("rigid"))
@@ -1042,11 +1038,79 @@ def frame_inputs(sop, asset, sess, j, start):
     return msg
 
 
+def operation(name):
+    """a long NeDO operation with Houdini's progress window and Esc. Its progress updates run the UI's events,
+    and a click or a key in the middle of a cook (a node selected, a parameter changed) would run inside the
+    cook: Houdini may then never return from it, and Esc cannot end the operation. While it runs the mouse and
+    the keys reach only the windows it opened (its progress window) and Esc; the rest are held and given to
+    Houdini when it ends, a brush's release among them"""
+    op = hou.InterruptableOperation("NeDO", long_operation_name=name, open_interrupt_dialog=True)
+    if not hou.isUIAvailable():
+        return op
+    return Held(op)
+
+
+class Held:
+    def __init__(self, op):
+        self.op = op
+
+    def __enter__(self):
+        import shiboken6
+        from PySide6 import QtCore, QtWidgets
+
+        def key(obj):  # the Qt object itself: some of Houdini's widgets define == and so cannot be in a set
+            return shiboken6.getCppPointer(obj)[0]
+
+        app, E = QtWidgets.QApplication.instance(), QtCore.QEvent.Type
+        tops = app.topLevelWidgets()
+        before = {key(w) for w in tops}
+        handles = {key(h) for h in (w.windowHandle() for w in tops) if h is not None}
+        inputs = {
+            E.MouseButtonPress,
+            E.MouseButtonRelease,
+            E.MouseButtonDblClick,
+            E.MouseMove,
+            E.Wheel,
+            E.KeyPress,
+            E.KeyRelease,
+            E.ShortcutOverride,
+            E.ContextMenu,
+        }
+        held = self.held = []
+
+        class Hold(QtCore.QObject):
+            def eventFilter(self, obj, event):
+                if event.type() not in inputs:
+                    return False
+                if event.type() in (E.KeyPress, E.KeyRelease) and event.key() == QtCore.Qt.Key.Key_Escape:
+                    return False
+                if isinstance(obj, QtWidgets.QWidget):
+                    ours = key(obj.window()) in before
+                else:
+                    ours = key(obj) in handles
+                if ours and event.type() != E.MouseMove:
+                    held.append((obj, event.clone()))
+                return ours
+
+        self.app, self.hold = app, Hold()
+        app.installEventFilter(self.hold)
+        return self.op.__enter__()
+
+    def __exit__(self, *exc):
+        import shiboken6
+
+        self.app.removeEventFilter(self.hold)
+        try:
+            return self.op.__exit__(*exc)
+        finally:
+            for obj, event in self.held:  # after the cook, as if they came now
+                if shiboken6.isValid(obj):
+                    self.app.postEvent(obj, event)
+
+
 def simulate(sop, asset, sess, k, start, stay=False):
     c, first = service(), sess["last"] + 1
-    with hou.InterruptableOperation(
-        "NeDO", long_operation_name="Simulating NeDO cloth", open_interrupt_dialog=True
-    ) as op:
+    with operation("Simulating NeDO cloth") as op:
         for j in range(first, k + 1):
             progress = (j - first) / (k - first + 1), f"Simulating frame {start + j} of {start + k}"
             op.updateLongProgress(*progress)
@@ -1089,7 +1153,64 @@ def post_frame(c, op, msg, progress):
     return box["reply"]
 
 
+def open_session(c, asset, key, msg, job):
+    """/sessions/open on a thread under the progress window: building the solver takes seconds, minutes the
+    first time, and Esc ends the cook at once. The service goes on building; the next cook with the same
+    inputs takes that session, job, one with others closes it"""
+    if job is not None and job["key"] != key:
+        abandon(job)
+        job = None
+    if job is None:
+        job = {"key": key, "box": {}, "port": c.port}
+
+        def run():
+            other = client.Client(c.port)  # the usual connection may be used meanwhile, after Esc
+            try:
+                job["box"]["reply"] = other.post("/sessions/open", msg)
+            except Exception as e:
+                job["box"]["error"] = e
+            if other.conn is not None:
+                other.conn.close()
+            if job.get("abandoned"):
+                drop(job)
+
+        job["thread"] = threading.Thread(target=run, daemon=True)
+        job["thread"].start()
+    try:
+        with operation("Building the NeDO solver") as op:
+            while job["thread"].is_alive():
+                job["thread"].join(0.05)
+                op.updateLongProgress(
+                    -1.0, "Building the NeDO solver for this scene (minutes the first time)"
+                )
+    except hou.OperationInterrupted:
+        OPENING[asset.sessionId()] = job
+        raise
+    if "error" in job["box"]:
+        raise job["box"]["error"]
+    return job["box"]["reply"]
+
+
+def abandon(job):
+    """a session being built that no cook will take: closed once it is there"""
+    job["abandoned"] = True
+    if not job["thread"].is_alive():
+        drop(job)
+
+
+def drop(job):
+    if "reply" in job["box"]:
+        try:
+            ended = {"session": job["box"]["reply"]["session"]}
+            client.Client(job["port"], timeout=5.0).post("/sessions/close", ended)
+        except client.ServiceError:
+            pass  # closed already, or the service is gone
+
+
 def close(asset):
+    job = OPENING.pop(asset.sessionId(), None)
+    if job is not None:
+        abandon(job)
     sess = SESSIONS.pop(asset.sessionId(), None)
     if sess is not None:
         try:
