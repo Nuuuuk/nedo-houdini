@@ -4,7 +4,7 @@
 <tr>
 <td width="73%">
 
-A set of Houdini vellum-like nodes that simulate cloth, soft bodies and rigid bodies together on your GPU as the timeline plays, with constraints and joints. They run on [NeDO](https://github.com/zhojyu/nedo) (Neural Deformable Optimizer), or on [NeDO in Newton](https://github.com/newton-physics/newton-neural) when the scene has rigid bodies.
+A set of Houdini vellum-like nodes that simulate cloth, soft bodies and rigid bodies together on your GPU as the timeline plays, with constraints and joints. They run on [NeDO](https://github.com/zhojyu/nedo) (Neural Deformable Optimizer), or on [NeDO in Newton](https://github.com/newton-physics/newton-neural/pull/8) when the scene has rigid bodies.
 
 </td>
 <td width="27%"><img src="media/tab_menu.webp" width="100%"></td>
