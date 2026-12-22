@@ -45,6 +45,12 @@ and `examples/demos_old.hip`:
 <img src="media/02_twist.webp" width="24%"> <img src="media/08_soft_toys.webp" width="24%">
 <img src="media/10_toy_pile.webp" width="24%">
 
+## NeDO vs Vellum
+
+<div><video src="https://github.com/user-attachments/assets/38d266b7-f207-4f94-93dc-4203469785af"></video></div>
+
+Seven cloth strips (10.5k points each) lowered into a glass vase (7,010 points). The physical properties nearly but not fully match on both sides: stretch, bend, friction, thickness, air drag, etc.
+
 ## Node Tree
 
 <img src="media/constraints_graph.webp" width="100%">
