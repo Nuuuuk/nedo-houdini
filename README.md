@@ -185,4 +185,5 @@ The NeDO in Newton upstream is [Newton](https://github.com/newton-physics/newton
 
 ## License
 
-Apache-2.0, see [LICENSE](LICENSE).
+The code in this repository is Apache-2.0, see [LICENSE](LICENSE).  
+The pretrained NeDO weights that the installer downloads are for non-commercial / research use only, [according to the NeDO author](https://github.com/zhojyu/nedo/issues/3).
