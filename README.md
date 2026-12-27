@@ -186,8 +186,8 @@ Uninstall.bat unlinks it and deletes the folder if you say so.
 
 ## Credits
 
-NeDO is by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin and Anka He Chen: [code](https://github.com/zhojyu/nedo) (Apache License 2.0), [project page](https://zhoujingyu.com/nedo/), at commit `7fdfb8c`.  
-The NeDO in Newton upstream is [Newton](https://github.com/newton-physics/newton) 1.8.0 and [newton-neural](https://github.com/newton-physics/newton-neural) at commit `a0099d8` from its pull request 8 (both Apache License 2.0).
+NeDO is by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin and Anka He Chen: [code](https://github.com/zhojyu/nedo) (Apache License 2.0), [project page](https://zhoujingyu.com/nedo/), at commit `c9134bf`.  
+The NeDO in Newton upstream is [Newton](https://github.com/newton-physics/newton) 1.8.0 and [newton-neural](https://github.com/newton-physics/newton-neural) at commit `c810b38` from its pull request 8 (both Apache License 2.0).
 
 ## License
 
