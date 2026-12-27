@@ -24,6 +24,7 @@ echo   .venv\    the Python packages of the solver service, with PyTorch (4.7 GB
 echo.
 echo and packages\nedo_houdini.json will be written in your Houdini user prefs folder.
 echo NeDO is fetched from github.com/zhojyu/nedo (Apache License 2.0).
+echo Its pretrained weights are for non-commercial / research use only.
 echo Press any key to start, or close this window to cancel.
 pause >nul
 echo.

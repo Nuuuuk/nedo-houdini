@@ -106,28 +106,15 @@ class Session:
         names["cloth_bend_scale"] = "bend_scale"
         cloth_values = {arg: t(m[name]) for name, arg in names.items() if name in m}
         pin_ids = m["pin_ids"]  # ascending, the order the solver wants pin targets in
-        # groups of points the network scales on their own, see mixed.Grouped; one group is upstream's way
-        groups = t(m["groups"], torch.long) if "groups" in m else None
-        if groups is not None:
-            groups = groups.unique(return_inverse=True)[1]
-            groups = groups if int(groups.max()) else None
-        pinned = self.inv_perm = self.pin_order = None
-        if len(pin_ids) and groups is None:
+        # pieces of more than one kind: upstream's scale per mesh component, each its own RMS and step scale
+        if "groups" in m and len(t(m["groups"], torch.long).unique()) > 1:
+            solver = replace(solver, scale_scope="component")
+        pinned = self.inv_perm = None
+        if len(pin_ids):
             pinned = torch.zeros(len(pos0), dtype=torch.bool, device=dev)
             pinned[t(pin_ids, torch.long)] = True
         else:  # as upstream's reorder_scene: Morton order unless pinned
             perm, inv, order = nedo["morton"](rest, cells)
-            if groups is not None:  # each group a range of points, Morton order inside it
-                perm = torch.argsort(groups * len(rest) + inv)
-                inv = torch.empty_like(perm)
-                inv[perm] = torch.arange(len(perm), device=dev)
-                order = torch.argsort(inv[cells].amin(1))
-                groups = groups[perm]
-                if len(pin_ids):  # pin targets come in the order of pin_ids, the solver wants its own
-                    moved = inv[t(pin_ids, torch.long)]
-                    pinned = torch.zeros(len(pos0), dtype=torch.bool, device=dev)
-                    pinned[moved] = True
-                    self.pin_order = torch.argsort(moved)
             rest, pos0, vel0 = rest[perm].contiguous(), pos0[perm].contiguous(), vel0[perm].contiguous()
             cells = inv[cells][order].contiguous()
             if mixed:
@@ -170,12 +157,6 @@ class Session:
         )
         if mixed:
             nedo["mixed"].enable_cloth(self.solver.energy)
-        self.grouped = None
-        if groups is not None:
-            ends = torch.bincount(groups).cumsum(0).tolist()
-            edges = self.model.edges if self.model.graph_edges is None else self.model.graph_edges
-            self.grouped = grouped = nedo["mixed"].Grouped(self.net, edges, list(zip([0, *ends], ends)))
-            self.solver.inference_network = lambda: grouped
         distance = pressure = None
         if len(dist):
             distance = (dist, t(m["distance_rest"]), t(m["distance_stiffness"]))
@@ -216,7 +197,7 @@ class Session:
         self.keep(0, pos=pos0, vel=vel0, hist=None, body=body0, pins=pins0, att=att0, solved=body0, info={})
         if self.joint_config is None:
             # capture the CUDA graph now on a throwaway state, so the first frame isn't a second slower
-            warm = self.State(pos0.clone(), vel0.clone(), history=self.start_history(pos0))
+            warm = self.State(pos0.clone(), vel0.clone(), history=None)
             self.solver.step_many(warm, [self.Control(body0, body0, pins0, att0)] * 2)
         self.restore(0)
 
@@ -236,7 +217,7 @@ class Session:
             t(f["pos"]),
             t(f["vel"]),
             previous_velocity=None if prev is None else t(prev),
-            history=self.start_history(t(f["pos"])) if hist is None else self.History(*(t(a) for a in hist)),
+            history=None if hist is None else self.History(*(t(a) for a in hist)),
             frame=k * self.substeps,
         )
         if self.joint_config is not None:
@@ -247,12 +228,7 @@ class Session:
         self.live = k
 
     def pins(self, m):
-        pins = self.t(m["pins"])
-        return pins if self.pin_order is None else pins[self.pin_order]
-
-    def start_history(self, positions):
-        """none: the solver makes upstream's. With groups, one step scale each"""
-        return None if self.grouped is None else self.grouped.history(self.net, positions)
+        return self.t(m["pins"])
 
     def joint_targets(self, body):
         return self.targets
