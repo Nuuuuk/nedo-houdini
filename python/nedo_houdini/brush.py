@@ -280,6 +280,10 @@ class Brush:
         self.show()
 
     def show(self):
+        self.place()
+        self.viewer.curViewport().draw()
+
+    def place(self):
         """the piece under the pointer or held, filled where it is now, and held, the line from where it is held to
         the pointer; or nothing"""
         held, over, geo = self.held, self.over, self.node.geometry() if self.node is not None else None
@@ -305,9 +309,10 @@ class Brush:
             self.line.setGeometry(self.pull)
         self.faces.show(on)
         self.line.show(on and held is not None)
-        self.viewer.curViewport().draw()
 
     def onDraw(self, kwargs):
+        if self.over is not None and self.over.get("frame") != hou.frame():
+            self.place()  # here, or it is drawn where the piece was a frame or two ago
         self.faces.draw(kwargs["draw_handle"])
         self.line.draw(kwargs["draw_handle"])
 
