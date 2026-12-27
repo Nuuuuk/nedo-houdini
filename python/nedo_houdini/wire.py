@@ -6,7 +6,7 @@ import struct
 
 import numpy as np
 
-SERVICE_VERSION = 30  # the node takes a service of this version only
+SERVICE_VERSION = 31  # the node takes a service of this version only
 GRAB_SLOTS = 256  # the most points a grab holds: fixed slots, which the service's recorded steps read
 
 # NeDO Joint's joint types, in the order the service numbers them, and what a type's limit and target measure:

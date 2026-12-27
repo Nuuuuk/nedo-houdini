@@ -26,6 +26,8 @@ INITIALIZATION = {
     "adaptive": "inertia-adaptive",
     "gravity": "inertia-full",
 }
+# Self Contact Detector tokens upstream has renamed, as scenes saved before still hold them
+OLD_DETECTORS = {"spatial_hashing": "hash_grid"}
 # the cloth NeDO trained with: stretch and area stiffness in N/m, bend stiffness. The scales multiply them
 TRI_KE, TRI_KA, EDGE_KE = 10.0, 20.0, 1.0e-3
 # a held body's spring. Newton's Picking defaults: stiffness for the body's own mass [1/s^2], and damping
@@ -575,7 +577,11 @@ class Session:
             dat_conservative_bound_relaxation=float(s["dat_gamma"]),
             particle_enable_self_contact=model.particle_count > 0,
             # Self Contact Detector: upstream's grid reads the triangles, so solids alone keep the BVH
-            particle_self_contact_detector=s["self_contact_detector"] if model.tri_count else "bvh",
+            particle_self_contact_detector=OLD_DETECTORS.get(
+                s["self_contact_detector"], s["self_contact_detector"]
+            )
+            if model.tri_count
+            else "bvh",
             particle_self_contact_margin=margin,
             particle_self_contact_gap=max(reach - margin, margin),
             particle_topological_contact_filter_threshold=int(s["filter_rings"]),
