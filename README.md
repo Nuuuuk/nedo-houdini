@@ -82,6 +82,10 @@ The inputs and outputs work like Vellum's: Geometry, Constraints and Collider, i
 
 - Joint Points (input, NeDO Joint only): a joint per point. `P` is the anchor, `jointtype` and `piecea` it has to have, a Distance `anchorb` too, other attributes are named as the joint's parameters. Fill from Input turns them into entries of the list
 
+### Parameters
+
+[docs/parameters.md](docs/parameters.md)
+
 ### Bodies
 
 <img src="media/nodes_bodies.webp" width="42%">
